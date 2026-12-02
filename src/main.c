@@ -2,9 +2,11 @@
 #include <stdint.h>
 #include <avr/interrupt.h>
 #include <avr/io.h>
+#include <avr/wdt.h>
 #include <util/atomic.h>
 
 #include "Buzzer.h"
+#include "Battery.h"
 #include "Charging.h"
 #include "Capacity.h"
 #include "Discharging.h"
@@ -12,18 +14,30 @@
 #include "OLED_Screen.h"
 #include "Storage.h"
 #include "config.h"
+#include "debug_log.h"
 #include "ina233.h"
 #include "twi.h"
 
-/* ---- System timebase (Timer0, 1 ms tick) ---- */
+/* ---- System timebase (Timer0, exact 19.2 kHz -> 1.000 ms + DDS buzzer) ---- */
 volatile uint32_t g_sys_millis = 0u;
-volatile uint32_t g_sys_micros = 0u;
+static volatile uint32_t g_timer0_ticks = 0u;
 
 ISR(TIMER0_COMPA_vect)
 {
-	g_sys_millis += TIMER0_TICK_MS;
-	g_sys_micros += 1000u;
+	static uint16_t s_ms_acc = 0u;
+
+	g_timer0_ticks++;
+
+	/* Exact 1.000 ms timebase from 19,200 Hz */
+	s_ms_acc += TIMER0_TICK_INC;
+	if (s_ms_acc >= TIMER0_FREQ_HZ) {
+		s_ms_acc -= TIMER0_FREQ_HZ;
+		g_sys_millis++;
+		buzzer_tick_1ms_isr();
+	}
 }
+
+/* P03 P05 P06 */
 
 uint32_t sys_millis(void)
 {
@@ -34,84 +48,407 @@ uint32_t sys_millis(void)
 	return ms;
 }
 
-uint32_t sys_micros(void)
+static uint16_t timer0_ticks_now_16(void)
 {
-	uint32_t us;
+	uint16_t ticks;
+
 	ATOMIC_BLOCK(ATOMIC_RESTORESTATE) {
-		us = g_sys_micros;
+		ticks = (uint16_t)g_timer0_ticks;
 	}
-	return us;
+	return ticks;
 }
 
-/* ---- SoC Lookup Tables (PROGMEM) ---- */
-/* CH1 Li-Ion: 3000mV=0%, 3500mV=10%, 3700mV=25%, 3800mV=50%, 3950mV=75%, 4100mV=90%, 4200mV=100% */
-const uint16_t CH1_SOC_VOLTAGE_MV[CH1_SOC_LUT_COUNT] PROGMEM = {
-	3000u, 3500u, 3700u, 3800u, 3950u, 4100u, 4200u
-};
-const uint8_t CH1_SOC_PERCENT[CH1_SOC_LUT_COUNT] PROGMEM = {
-	0u, 10u, 25u, 50u, 75u, 90u, 100u
+#if defined(DEBUG_CHG_LOG) || defined(DEBUG_OPENLOOP)
+static uint32_t timer0_counts_now(void)
+{
+	uint32_t ticks;
+	uint8_t tcnt;
+
+	ATOMIC_BLOCK(ATOMIC_RESTORESTATE) {
+		ticks = g_timer0_ticks;
+		tcnt = TCNT0;
+		if ((TIFR0 & _BV(OCF0A)) != 0u && tcnt < (uint8_t)TIMER0_OCR0A) {
+			ticks++;
+		}
+	}
+	return (ticks * ((uint32_t)TIMER0_OCR0A + 1UL)) + (uint32_t)tcnt;
+}
+
+static uint32_t timer0_delta_us(uint32_t prev_counts, uint32_t now_counts)
+{
+	uint32_t delta = now_counts - prev_counts;
+	if (delta > 6000000UL) {
+		delta = 6000000UL;
+	}
+	return (delta * 625UL) / 1152UL;
+}
+#endif
+
+/* ---- SoC Lookup Tables & Hardware/Chemistry Descriptor Table (PROGMEM) ---- */
+const uint16_t CH1_SOC_VOLTAGE_MV[CH1_SOC_LUT_COUNT] PROGMEM = CH1_SOC_VOLTAGE_LUT;
+const uint8_t CH1_SOC_PERCENT[CH1_SOC_LUT_COUNT] PROGMEM = CH1_SOC_PERCENT_LUT;
+
+const uint16_t CH2_SOC_VOLTAGE_MV[CH2_SOC_LUT_COUNT] PROGMEM = CH2_SOC_VOLTAGE_LUT;
+const uint8_t CH2_SOC_PERCENT[CH2_SOC_LUT_COUNT] PROGMEM = CH2_SOC_PERCENT_LUT;
+
+static const char s_ch1_name[] PROGMEM = "LI-ION";
+static const char s_ch2_name[] PROGMEM = "LIFEPO4";
+static const char s_ch3_name[] PROGMEM = "CH3";
+static const char s_ch4_name[] PROGMEM = "CH4";
+
+static const ChannelDesc_t s_channel_desc[TOTAL_CHANNELS] PROGMEM = {
+	{
+		&PORTB, _BV(CHARGE1_BIT), &TCCR1A, _BV(COM1A1) | _BV(COM1A0), &OCR1AL,
+		&PORTB, _BV(DISCHARGE1_BIT), INA233_CH1_I2C_ADDRESS, s_ch1_name,
+		{
+			CH1_FULL_CHARGE_MV, CH1_STORAGE_MV, CH1_SAFE_CUTOFF_MV, CH1_DSG_MENU_MAX_MV,
+			CH1_TRICKLE_ENTER_MV, CH1_TRICKLE_EXIT_MV, CH1_TRICKLE_CURRENT_MA,
+			CH1_SOC_LUT_COUNT, CH1_SOC_VOLTAGE_MV, CH1_SOC_PERCENT
+		}
+	},
+	{
+		&PORTB, _BV(CHARGE2_BIT), &TCCR1A, _BV(COM1B1) | _BV(COM1B0), &OCR1BL,
+		&PORTB, _BV(DISCHARGE2_BIT), INA233_CH2_I2C_ADDRESS, s_ch2_name,
+		{
+			CH2_FULL_CHARGE_MV, CH2_STORAGE_MV, CH2_SAFE_CUTOFF_MV, CH2_DSG_MENU_MAX_MV,
+			CH2_TRICKLE_ENTER_MV, CH2_TRICKLE_EXIT_MV, CH2_TRICKLE_CURRENT_MA,
+			CH2_SOC_LUT_COUNT, CH2_SOC_VOLTAGE_MV, CH2_SOC_PERCENT
+		}
+	},
+	{
+		&PORTB, _BV(CHARGE3_BIT), &TCCR2A, _BV(COM2A1) | _BV(COM2A0), &OCR2A,
+		&PORTB, _BV(DISCHARGE3_BIT), INA233_CH3_I2C_ADDRESS, s_ch3_name,
+		{
+			CH3_FULL_CHARGE_MV, CH3_STORAGE_MV, CH3_SAFE_CUTOFF_MV, CH3_DSG_MENU_MAX_MV,
+			CH3_TRICKLE_ENTER_MV, CH3_TRICKLE_EXIT_MV, CH3_TRICKLE_CURRENT_MA,
+			CH3_SOC_LUT_COUNT, CH3_SOC_VOLTAGE_MV, CH3_SOC_PERCENT
+		}
+	},
+	{
+		&PORTD, _BV(CHARGE4_BIT), &TCCR2A, _BV(COM2B1) | _BV(COM2B0), &OCR2B,
+		&PORTC, _BV(DISCHARGE4_BIT), INA233_CH4_I2C_ADDRESS, s_ch4_name,
+		{
+			CH4_FULL_CHARGE_MV, CH4_STORAGE_MV, CH4_SAFE_CUTOFF_MV, CH4_DSG_MENU_MAX_MV,
+			CH4_TRICKLE_ENTER_MV, CH4_TRICKLE_EXIT_MV, CH4_TRICKLE_CURRENT_MA,
+			CH4_SOC_LUT_COUNT, CH4_SOC_VOLTAGE_MV, CH4_SOC_PERCENT
+		}
+	}
 };
 
-/* CH2 LiFePO4: 2500mV=0%, 3000mV=10%, 3200mV=20%, 3280mV=50%, 3330mV=80%, 3450mV=95%, 3650mV=100% */
-const uint16_t CH2_SOC_VOLTAGE_MV[CH2_SOC_LUT_COUNT] PROGMEM = {
-	2500u, 3000u, 3200u, 3280u, 3330u, 3450u, 3650u
-};
-const uint8_t CH2_SOC_PERCENT[CH2_SOC_LUT_COUNT] PROGMEM = {
-	0u, 10u, 20u, 50u, 80u, 95u, 100u
-};
+void Channel_GetDesc(uint8_t channel, ChannelDesc_t *out)
+{
+	uint8_t idx = (channel < TOTAL_CHANNELS) ? channel : 0u;
+	memcpy_P(out, &s_channel_desc[idx], sizeof(ChannelDesc_t));
+}
+
+void Channel_GetChemistry(uint8_t channel, batt_chemistry_t *out)
+{
+	uint8_t idx = (channel < TOTAL_CHANNELS) ? channel : 0u;
+	memcpy_P(out, &s_channel_desc[idx].chem, sizeof(batt_chemistry_t));
+}
 
 /* ---- Global objects ---- */
-volatile ina233_raw_sample_t g_ina233_samples[INA233_CHANNEL_COUNT];
-volatile bool g_ina233_sample_valid[INA233_CHANNEL_COUNT];
-volatile bool g_oled_ready;
+static bool s_oled_ready = false;
 
-/* Per-channel active modules */
-bool g_charging_active[TOTAL_CHANNELS] = {false, false, false, false};
-bool g_discharging_active[TOTAL_CHANNELS] = {false, false, false, false};
-bool g_storage_active[TOTAL_CHANNELS] = {false, false, false, false};
-bool g_capacity_active[TOTAL_CHANNELS] = {false, false, false, false};
+/* Unified per-channel owner & state (R10 / Phase 3) */
+ChannelState_t g_channels[ACTIVE_CHANNELS];
+static uint8_t s_ovp_count[ACTIVE_CHANNELS];
+static uint8_t s_ocp_count[ACTIVE_CHANNELS];
+static uint8_t s_open_count[ACTIVE_CHANNELS];
+static uint8_t s_presence_known_mask;
+static uint8_t s_presence_mask;
+static int16_t i_avg_500ms_ma[ACTIVE_CHANNELS];
+static int32_t s_i_sum_500ms_ma[ACTIVE_CHANNELS];
+static uint8_t s_i_count_500ms[ACTIVE_CHANNELS];
+
+static void channel_stop_all(uint8_t channel)
+{
+	Channel_SetMode(channel, CH_MODE_OFF);
+	charging_stop(channel);
+	discharging_stop(channel);
+	storage_stop(channel);
+	capacity_stop(channel);
+}
+
+static void channel_latch_fault(uint8_t channel, uint8_t fault_code)
+{
+	if (g_channels[channel].top_state == STATE_RUNNING) {
+		g_channels[channel].cycle_elapsed_ms =
+			sys_millis() - g_channels[channel].cycle_start_ms;
+	}
+	channel_stop_all(channel);
+	g_channels[channel].owner = MODE_OWNER_NONE;
+	g_channels[channel].fault_code = fault_code;
+	g_channels[channel].top_state = STATE_FAULT;
+}
+
+static void update_current_average(uint8_t channel, int16_t current_ma)
+{
+	if (!charging_is_active(channel)) {
+		i_avg_500ms_ma[channel] = current_ma;
+		s_i_sum_500ms_ma[channel] = 0L;
+		s_i_count_500ms[channel] = 0u;
+		return;
+	}
+
+	if (s_i_count_500ms[channel] == 0u) {
+		i_avg_500ms_ma[channel] = current_ma;
+		s_i_sum_500ms_ma[channel] = current_ma;
+		s_i_count_500ms[channel] = 1u;
+		return;
+	}
+
+	s_i_sum_500ms_ma[channel] += current_ma;
+	s_i_count_500ms[channel]++;
+	if (s_i_count_500ms[channel] >= 10u) {
+		i_avg_500ms_ma[channel] =
+			(int16_t)(s_i_sum_500ms_ma[channel] / 10L);
+		s_i_sum_500ms_ma[channel] = 0L;
+		s_i_count_500ms[channel] = 0u;
+	}
+}
+
+static void channel_complete_mode(uint8_t ch)
+{
+	if (ch >= ACTIVE_CHANNELS) {
+		return;
+	}
+	Channel_SetMode(ch, CH_MODE_OFF);
+	if (g_channels[ch].top_state == STATE_RUNNING) {
+		g_channels[ch].cycle_elapsed_ms = sys_millis() - g_channels[ch].cycle_start_ms;
+		g_channels[ch].top_state = STATE_DONE;
+		g_channels[ch].owner = MODE_OWNER_NONE;
+		soc_display[ch] = 100u;
+		Buzzer_PlayComplete();
+	}
+}
+
+void Channel_ResetCycleTimer(uint8_t channel)
+{
+	if (channel < ACTIVE_CHANNELS) {
+		g_channels[channel].cycle_start_ms = sys_millis();
+		g_channels[channel].cycle_elapsed_ms = 0u;
+	}
+}
+
+uint32_t Channel_GetCycleElapsedMs(uint8_t channel)
+{
+	if (channel >= ACTIVE_CHANNELS) {
+		return 0u;
+	}
+	if (g_channels[channel].top_state == STATE_RUNNING) {
+		return sys_millis() - g_channels[channel].cycle_start_ms;
+	}
+	return g_channels[channel].cycle_elapsed_ms;
+}
+
+void Channel_StopMode(uint8_t channel)
+{
+	if (channel >= ACTIVE_CHANNELS) {
+		return;
+	}
+	charging_stop(channel);
+	discharging_stop(channel);
+	storage_stop(channel);
+	capacity_stop(channel);
+	Channel_SetMode(channel, CH_MODE_OFF);
+	g_channels[channel].owner = MODE_OWNER_NONE;
+	g_channels[channel].cycle_elapsed_ms = 0u;
+	Buzzer_CancelMelody(); /* P05: manual stop is silent */
+	if (g_channels[channel].top_state != STATE_FAULT) {
+		g_channels[channel].top_state = STATE_IDLE;
+	}
+}
+
+void Channel_StartMode(uint8_t channel, mode_owner_t owner, uint16_t current_ma, uint16_t cutoff_mv)
+{
+	if (channel >= ACTIVE_CHANNELS || g_channels[channel].top_state == STATE_FAULT) {
+		return;
+	}
+	Channel_StopMode(channel);
+	Buzzer_CancelMelody();
+	if (!g_channels[channel].sample_valid) {
+		return;
+	}
+
+	uint32_t now = sys_millis();
+	g_channels[channel].owner = owner;
+	g_channels[channel].top_state = STATE_RUNNING;
+	g_channels[channel].fault_code = FAULT_NONE;
+	s_ovp_count[channel] = 0u;
+	s_ocp_count[channel] = 0u;
+	s_open_count[channel] = 0u;
+	s_i_sum_500ms_ma[channel] = 0L;
+	s_i_count_500ms[channel] = 0u;
+	i_avg_500ms_ma[channel] = g_channels[channel].i_bat_ma;
+	g_channels[channel].cycle_start_ms = now;
+	g_channels[channel].cycle_elapsed_ms = 0u;
+	g_channels[channel].last_dsg_step_ms = now;
+
+	switch (owner) {
+	case MODE_OWNER_CHARGE: {
+		batt_chemistry_t chem;
+		Channel_GetChemistry(channel, &chem);
+		charging_start(channel, current_ma, chem.v_full_mv);
+		break;
+	}
+	case MODE_OWNER_DISCHARGE:
+		discharging_start(channel, cutoff_mv);
+		break;
+	case MODE_OWNER_STORAGE:
+		storage_start(channel, current_ma);
+		break;
+	case MODE_OWNER_CAPACITY:
+		capacity_menu_enable(channel);
+		capacity_start(channel, current_ma);
+		break;
+	default:
+		Channel_StopMode(channel);
+		break;
+	}
+}
 
 static void refresh_samples(ina233_device_t devices[INA233_CHANNEL_COUNT],
 	ina233_raw_sample_t samples[INA233_CHANNEL_COUNT],
 	const bool device_ready[INA233_CHANNEL_COUNT],
-	bool sample_valid[INA233_CHANNEL_COUNT])
+	bool sample_valid[INA233_CHANNEL_COUNT],
+	uint16_t sample_ticks[INA233_CHANNEL_COUNT])
 {
 	uint8_t channel;
 
 	for (channel = 0u; channel < (uint8_t)INA233_CHANNEL_COUNT; ++channel) {
-		sample_valid[channel] = device_ready[channel]
+		bool ok = device_ready[channel]
 			&& ina233_read_sample(&devices[channel], &samples[channel]);
-		g_ina233_sample_valid[channel] = sample_valid[channel];
-		if (sample_valid[channel]) {
-			g_ina233_samples[channel] = samples[channel];
+		sample_valid[channel] = ok;
+		g_channels[channel].sample_valid = ok;
+		if (ok) {
+			sample_ticks[channel] = timer0_ticks_now_16();
+			g_channels[channel].i2c_fail_count = 0u;
+			g_channels[channel].v_bat_mv = samples[channel].bus_voltage_mv;
+			g_channels[channel].i_bat_ma = samples[channel].current_ma;
+			uint8_t channel_mask = (uint8_t)(1u << channel);
+			bool present = samples[channel].bus_voltage_mv >= BATT_PRESENCE_THRESHOLD_MV;
+			if ((s_presence_known_mask & channel_mask) != 0u
+				&& (s_presence_mask & channel_mask) == 0u
+				&& present) {
+				Buzzer_PlayBatteryInserted();
+			}
+			s_presence_known_mask |= channel_mask;
+			if (present) {
+				s_presence_mask |= channel_mask;
+			} else {
+				s_presence_mask &= (uint8_t)~channel_mask;
+			}
+
+			batt_chemistry_t chem;
+			Channel_GetChemistry(channel, &chem);
+			bool charging_owner = g_channels[channel].owner == MODE_OWNER_CHARGE
+				|| (g_channels[channel].owner == MODE_OWNER_STORAGE
+					&& storage_get_state(channel) == STG_STATE_SUB_CHARGE)
+				|| (g_channels[channel].owner == MODE_OWNER_CAPACITY
+					&& capacity_get_state(channel) == CAP_STATE_STAGE2_CHARGE);
+			if (charging_owner
+				&& samples[channel].bus_voltage_mv > (uint16_t)(chem.v_full_mv + 150u)) {
+				if (s_ovp_count[channel] < 3u) {
+					s_ovp_count[channel]++;
+				}
+			} else {
+				s_ovp_count[channel] = 0u;
+			}
+
+			if (g_channels[channel].owner != MODE_OWNER_NONE
+				&& (samples[channel].current_ma > 1450
+					|| samples[channel].current_ma < -1450)) {
+				if (s_ocp_count[channel] < 3u) {
+					s_ocp_count[channel]++;
+				}
+			} else {
+				s_ocp_count[channel] = 0u;
+			}
+
+			if (s_ovp_count[channel] >= 3u) {
+				channel_latch_fault(channel, FAULT_OVP);
+				continue;
+			}
+			if (s_ocp_count[channel] >= 3u) {
+				channel_latch_fault(channel, FAULT_OCP);
+				continue;
+			}
+
+			uint32_t elapsed = Channel_GetCycleElapsedMs(channel);
+			charging_state_t cs = charging_get_state(channel);
+			bool low_current_open = g_channels[channel].owner == MODE_OWNER_CHARGE
+				&& (cs == CHG_STATE_CC || cs == CHG_STATE_LIMITED)
+				&& charging_get_pwm(channel) > 40u
+				&& samples[channel].current_ma < 10;
+			bool low_voltage_open =
+				samples[channel].bus_voltage_mv < BATT_PRESENCE_THRESHOLD_MV;
+			if (g_channels[channel].owner != MODE_OWNER_NONE
+				&& elapsed >= 1000UL
+				&& (low_current_open || low_voltage_open)) {
+				if (s_open_count[channel] < 11u) {
+					s_open_count[channel]++;
+				}
+			} else {
+				s_open_count[channel] = 0u;
+			}
+			if (s_open_count[channel] >= 11u) {
+				channel_stop_all(channel);
+				g_channels[channel].owner = MODE_OWNER_NONE;
+				g_channels[channel].fault_code = FAULT_OPEN;
+				g_channels[channel].cycle_elapsed_ms = 0u;
+				g_channels[channel].top_state = STATE_DISCONNECTED;
+			}
+		} else {
+			s_ovp_count[channel] = 0u;
+			s_ocp_count[channel] = 0u;
+			s_open_count[channel] = 0u;
+			s_i_sum_500ms_ma[channel] = 0L;
+			s_i_count_500ms[channel] = 0u;
+			if (g_channels[channel].i2c_fail_count < 255u) {
+				g_channels[channel].i2c_fail_count++;
+			}
+			if (g_channels[channel].owner != MODE_OWNER_NONE) {
+				charging_notify_twi_error(channel);
+				if (g_channels[channel].i2c_fail_count >= I2C_FAULT_LIMIT) {
+					channel_latch_fault(channel, FAULT_I2C);
+				}
+			}
 		}
 	}
 }
 
 int main(void)
 {
+	MCUSR &= (uint8_t)~_BV(WDRF); /* P10-SAFETY: clear watchdog reset cause */
+	wdt_disable();
+	wdt_enable(WDTO_500MS); /* P12: retain watchdog with 500 ms timeout */
 	/* -----------------------------------------------------------------
 	 * PROMPT BLOCK 02: SAFE BOOT INITIALIZATION
 	 * Execute as FIRST lines of main() BEFORE configuring DDRx:
 	 * Pre-latch all PMOS gates HIGH (OFF) and NMOS gates LOW (OFF)
 	 * ----------------------------------------------------------------- */
+	DDRD &= (uint8_t)~_BV(INA233_ALERT_BIT);
+	PORTD &= (uint8_t)~_BV(INA233_ALERT_BIT);
 	PORTB |= (1 << PB1) | (1 << PB2) | (1 << PB3);    /* Pre-latch CHG_MOSFET1..3 HIGH (PMOS OFF) */
 	PORTD |= (1 << PD3);                              /* Pre-latch CHG_MOSFET4 HIGH (PMOS OFF) */
 	PORTB &= ~((1 << PB0) | (1 << PB4) | (1 << PB5)); /* Pre-latch DSG_MOSFET1..3 LOW (NMOS OFF) */
 	PORTC &= ~(1 << PC0);                             /* Pre-latch DSG_MOSFET4 LOW (NMOS OFF) */
+	BUZZER_PORT &= (uint8_t)~_BV(BUZZER_BIT);         /* Pre-latch Buzzer LOW */
 
 	/* Safe output configuration with zero reset glitch */
 	DDRB |= (1 << PB1) | (1 << PB2) | (1 << PB3) | (1 << PB0) | (1 << PB4) | (1 << PB5);
-	DDRD |= (1 << PD3) | (1 << PD4);
+	DDRD |= (1 << PD3);
+	BUZZER_DDR |= _BV(BUZZER_BIT);
 	DDRC |= (1 << PC0);
 
 	/* -----------------------------------------------------------------
-	 * Configure Timer0 as 1.000 ms System Timebase (CTC mode)
-	 * Prescaler = 64, OCR0A = 229 -> 14,745,600 / (64 * 230) = 1001.7 Hz
+	 * Configure Timer0 at 19.200 kHz exact (CTC mode)
+	 * Prescaler = 8, OCR0A = 95 -> 14,745,600 / (8 * 96) = 19,200 Hz
 	 * ----------------------------------------------------------------- */
 	TCCR0A = _BV(WGM01);                          /* CTC mode */
-	TCCR0B = _BV(CS01) | _BV(CS00);               /* Prescaler = 64 */
-	OCR0A = (uint8_t)TIMER0_OCR0A;                /* 229 -> 1.000 ms tick */
+	TCCR0B = _BV(CS01);                           /* Prescaler = 8 */
+	OCR0A = (uint8_t)TIMER0_OCR0A;                /* 95 -> 19.2 kHz exact */
 	OCR0B = 0;
 	TCNT0 = 0;
 	TIFR0 = _BV(OCF0A) | _BV(OCF0B);
@@ -125,50 +462,210 @@ int main(void)
 	encoder_init();
 	buzzer_init();
 
-	/* INA233 ALERT line: PD5 input with internal pull-up */
+	/* INA233 ALERT line: PD5 input with internal pull-up disabled (external 5.1k R14) */
 	INA233_ALERT_DDR &= (uint8_t)~_BV(INA233_ALERT_BIT);
-	INA233_ALERT_PORT |= _BV(INA233_ALERT_BIT);
+	INA233_ALERT_PORT &= (uint8_t)~_BV(INA233_ALERT_BIT);
 
 	/* Hardware TWI (400 kHz) */
 	twi_init();
 
-	/* Initialize INA233 telemetry chips */
+	/* Initialize unified channel state & INA233 telemetry chips from PROGMEM descriptors */
 	ina233_device_t devices[INA233_CHANNEL_COUNT] = {{0}};
 	ina233_raw_sample_t samples[INA233_CHANNEL_COUNT] = {{0}};
-	bool device_ready[INA233_CHANNEL_COUNT] = {false, false};
-	bool sample_valid[INA233_CHANNEL_COUNT] = {false, false};
+	bool device_ready[INA233_CHANNEL_COUNT] = {false};
+	bool sample_valid[INA233_CHANNEL_COUNT] = {false};
+	uint16_t sample_ticks[INA233_CHANNEL_COUNT] = {0u};
 
-	device_ready[0] = ina233_device_init(&devices[0], INA233_CH1_I2C_ADDRESS,
-		INA233_R_SHUNT_OHMS, 1.5f);
-	device_ready[1] = ina233_device_init(&devices[1], INA233_CH2_I2C_ADDRESS,
-		INA233_R_SHUNT_OHMS, 1.5f);
-
-	capacity_set_device(0, &devices[0]);
-	capacity_set_device(1, &devices[1]);
+	for (uint8_t ch = 0u; ch < (uint8_t)INA233_CHANNEL_COUNT; ++ch) {
+		ChannelDesc_t desc;
+		Channel_GetDesc(ch, &desc);
+		g_channels[ch].selected_current_ma = CHG_CURRENT_DEFAULT_MA;
+		g_channels[ch].selected_cutoff_idx = 0u;
+		device_ready[ch] = ina233_device_init(&devices[ch], desc.ina233_addr);
+		capacity_set_device(ch, &devices[ch]);
+	}
 
 	/* Initial telemetry read */
-	refresh_samples(devices, samples, device_ready, sample_valid);
+	refresh_samples(devices, samples, device_ready, sample_valid, sample_ticks);
 
 	/* Initialize OLED display */
-	g_oled_ready = oled_screen_init();
-	if (g_oled_ready) {
+	s_oled_ready = oled_screen_init();
+	if (s_oled_ready) {
 		bool alert_active = (INA233_ALERT_PIN & _BV(INA233_ALERT_BIT)) == 0u;
-		oled_screen_render(sample_valid, samples, alert_active);
+		oled_screen_render(sample_valid, samples, i_avg_500ms_ma,
+			alert_active);
+		while (oled_screen_task()) {}
 	}
+
+	/* Optional UART/ADC debug logger (compiled out in release) */
+	debug_log_init();
+
+	/* P03: queue startup arpeggio immediately before interrupt enable */
+	Buzzer_PlayStartup();
 
 	/* Enable global interrupts */
 	sei();
 
 	/* -----------------------------------------------------------------
 	 * ZERO-BLOCKING COOPERATIVE SCHEDULER
-	 * Telemetry: 50 ms, PID/Storage/Capacity: 20 ms, GUI: 100 ms, Buzzer: async
+	 * PID/Sync Read: 20 ms (FIRST), SoC/Avg: 50 ms, GUI: 100 ms (chunked <=1ms), Buzzer: async
 	 * ----------------------------------------------------------------- */
 	uint32_t last_telemetry_ms = 0u;
 	uint32_t last_pid_ms = 0u;
 	uint32_t last_gui_ms = 0u;
+	uint16_t prev_pid_ticks = timer0_ticks_now_16();
+#if defined(DEBUG_CHG_LOG) || defined(DEBUG_OPENLOOP)
+	uint32_t prev_pid_counts = timer0_counts_now();
+#endif
+	bool     has_prev_pid = false;
+	uint16_t pid_overrun_count = 0u;
+	(void)pid_overrun_count;
 
 	for (;;) {
 		uint32_t now = sys_millis();
+		wdt_reset(); /* P10-SAFETY: reset watchdog each cooperative loop */
+
+		/* Non-blocking TWI bus recovery step (one edge per pass when active) */
+		twi_task();
+
+		/* PID / Storage / Capacity Task FIRST: 20 ms fixed-phase with fresh synchronous samples */
+		if ((uint32_t)(now - last_pid_ms) >= CONTROL_PERIOD_MS) {
+			last_pid_ms += CONTROL_PERIOD_MS;
+			if ((uint32_t)(now - last_pid_ms) >= CONTROL_PERIOD_MS) {
+				last_pid_ms = now;
+			}
+
+			/* 19.2 kHz ticks: 20 ms = 384 ticks; +/-25% = [288, 480] ticks */
+			uint16_t now_ticks = timer0_ticks_now_16();
+			uint16_t dt_ticks = (uint16_t)(now_ticks - prev_pid_ticks);
+			prev_pid_ticks = now_ticks;
+#if defined(DEBUG_CHG_LOG) || defined(DEBUG_OPENLOOP)
+			uint32_t now_counts = timer0_counts_now();
+			uint32_t tick_dt_us = has_prev_pid
+				? timer0_delta_us(prev_pid_counts, now_counts)
+				: 20000UL;
+			prev_pid_counts = now_counts;
+#endif
+			bool dt_ok = !has_prev_pid || (dt_ticks >= 288u && dt_ticks <= 480u);
+			has_prev_pid = true;
+			if (!dt_ok && pid_overrun_count < 65535u) {
+				pid_overrun_count++;
+			}
+			charging_set_tick_dt_ok(dt_ok);
+
+			/* Read fresh READ_VBUS + READ_IIN before PID */
+			refresh_samples(devices, samples, device_ready, sample_valid, sample_ticks);
+
+			for (uint8_t ch = 0u; ch < INA233_CHANNEL_COUNT; ++ch) {
+				if (g_channels[ch].top_state == STATE_FAULT || !sample_valid[ch]) {
+					continue;
+				}
+
+				/* 192 ticks @ 19.2 kHz = 10.0 ms max sample age */
+				uint16_t age_ticks = (uint16_t)(timer0_ticks_now_16() - sample_ticks[ch]);
+				if (age_ticks > 192u) {
+					continue;
+				}
+
+				uint16_t v_mv = samples[ch].bus_voltage_mv;
+				int16_t i_ma = samples[ch].current_ma;
+				uint32_t elapsed = Channel_GetCycleElapsedMs(ch);
+
+				bool cycle_timeout = ((g_channels[ch].owner == MODE_OWNER_CHARGE
+						|| g_channels[ch].owner == MODE_OWNER_STORAGE
+						|| g_channels[ch].owner == MODE_OWNER_DISCHARGE)
+					&& elapsed >= 21600000UL)
+					|| (g_channels[ch].owner == MODE_OWNER_CAPACITY && elapsed >= 36000000UL); /* P10-SAFETY */
+				if (cycle_timeout) {
+					Channel_SetMode(ch, CH_MODE_OFF);
+					charging_stop(ch);
+					discharging_stop(ch);
+					storage_stop(ch);
+					capacity_stop(ch);
+					g_channels[ch].owner = MODE_OWNER_NONE;
+					g_channels[ch].fault_code = FAULT_TIMEOUT;
+					g_channels[ch].top_state = STATE_FAULT;
+					continue;
+				}
+
+				/* If idle and cell removed, reflect STATE_DISCONNECTED */
+				if (g_channels[ch].owner == MODE_OWNER_NONE) {
+					if (v_mv < BATT_PRESENCE_THRESHOLD_MV) {
+						Channel_SetMode(ch, CH_MODE_OFF);
+						g_channels[ch].fault_code = FAULT_OPEN;
+						g_channels[ch].top_state = STATE_DISCONNECTED;
+						g_channels[ch].cycle_elapsed_ms = 0u;
+					} else if (g_channels[ch].top_state == STATE_DISCONNECTED) {
+						g_channels[ch].fault_code = FAULT_NONE;
+						g_channels[ch].top_state = STATE_IDLE;
+					}
+					continue;
+				}
+
+				bool was_charging = charging_is_active(ch);
+				switch (g_channels[ch].owner) {
+				case MODE_OWNER_CHARGE:
+					charging_control_step(ch, v_mv, i_ma);
+					if (charging_is_done(ch)) {
+						charging_stop(ch);
+						channel_complete_mode(ch);
+					}
+					break;
+
+				case MODE_OWNER_DISCHARGE:
+					if ((uint32_t)(now - g_channels[ch].last_dsg_step_ms) >= DISCHARGE_PERIOD_MS) {
+						g_channels[ch].last_dsg_step_ms = now;
+						discharging_control_step(ch, v_mv);
+					}
+					if (discharging_is_done(ch)) {
+						discharging_stop(ch);
+						channel_complete_mode(ch);
+					}
+					break;
+
+				case MODE_OWNER_STORAGE:
+					storage_advance(ch, v_mv, i_ma);
+					if (storage_is_done(ch)) {
+						storage_stop(ch);
+						channel_complete_mode(ch);
+					}
+					break;
+
+				case MODE_OWNER_CAPACITY:
+					capacity_advance(ch, v_mv, i_ma, &devices[ch]);
+					if (capacity_is_done(ch)) {
+						capacity_stop(ch);
+						channel_complete_mode(ch);
+					}
+					break;
+
+				default:
+					break;
+				}
+
+#if defined(DEBUG_CHG_LOG) || defined(DEBUG_OPENLOOP)
+				if (was_charging || charging_is_active(ch)) {
+					uint16_t sample_age_ms = (uint16_t)(((uint32_t)age_ticks * 10UL) / 192UL);
+					uint16_t vcc_mv = debug_log_read_vcc_mv();
+					debug_log_charging_tick(ch, sys_millis(), i_ma, v_mv,
+						sample_age_ms, tick_dt_us, vcc_mv);
+				}
+#else
+				(void)was_charging;
+#endif
+			}
+		}
+
+		/* 50 ms Telemetry Averaging & SoC Task (keeps Battery.c 50 ms Coulomb cadence) */
+		if ((uint32_t)(now - last_telemetry_ms) >= TELEMETRY_PERIOD_MS) {
+			last_telemetry_ms = now;
+			for (uint8_t ch = 0u; ch < INA233_CHANNEL_COUNT; ++ch) {
+				if (sample_valid[ch]) {
+					update_current_average(ch, samples[ch].current_ma);
+				}
+			}
+			Battery_UpdateSoC();
+		}
 
 		/* Encoder switch polling (single press / double press events) */
 		encoder_event_t event = encoder_poll();
@@ -179,64 +676,18 @@ int main(void)
 		/* Always poll rotary step navigation */
 		oled_screen_handle_encoder_event(ENCODER_EVENT_NONE);
 
-		/* Telemetry Task: 50 ms */
-		if (now - last_telemetry_ms >= 50u) {
-			last_telemetry_ms = now;
-			refresh_samples(devices, samples, device_ready, sample_valid);
-		}
-
-		/* PID / Storage / Capacity Task: 20 ms */
-		if (now - last_pid_ms >= 20u) {
-			last_pid_ms = now;
-
-			for (uint8_t ch = 0u; ch < INA233_CHANNEL_COUNT; ++ch) {
-				if (!sample_valid[ch]) {
-					continue;
-				}
-
-				uint16_t v_mv = (uint16_t)(g_ina233_samples[ch].bus_voltage_v * 1000.0f);
-				int16_t i_ma = (int16_t)g_ina233_samples[ch].current_ma;
-
-				/* Charging regulation */
-				if (g_charging_active[ch]) {
-					charging_control_step(ch, v_mv, i_ma);
-					if (charging_is_done(ch)) {
-						g_charging_active[ch] = false;
-					}
-				}
-
-				/* Discharging regulation */
-				if (g_discharging_active[ch]) {
-					bool continue_dsg = discharging_control_step(ch, v_mv);
-					if (!continue_dsg) {
-						g_discharging_active[ch] = false;
-					}
-				}
-
-				/* Automated storage conditioning */
-				if (g_storage_active[ch]) {
-					storage_advance(ch, v_mv);
-					if (storage_is_done(ch)) {
-						g_storage_active[ch] = false;
-					}
-				}
-
-				/* 2-stage capacity measurement */
-				if (g_capacity_active[ch]) {
-					capacity_advance(ch, v_mv, i_ma, &devices[ch]);
-					if (capacity_is_done(ch)) {
-						g_capacity_active[ch] = false;
-					}
-				}
-			}
+		/* Non-blocking OLED chunk flush (<= 0.6 ms per pass) */
+		if (s_oled_ready) {
+			(void)oled_screen_task();
 		}
 
 		/* GUI Rendering Task: 100 ms */
-		if (now - last_gui_ms >= 100u) {
+		if ((uint32_t)(now - last_gui_ms) >= GUI_PERIOD_MS) {
 			last_gui_ms = now;
 			bool alert_active = (INA233_ALERT_PIN & _BV(INA233_ALERT_BIT)) == 0u;
-			if (g_oled_ready) {
-				oled_screen_render(sample_valid, samples, alert_active);
+			if (s_oled_ready) {
+				oled_screen_render(sample_valid, samples, i_avg_500ms_ma,
+					alert_active);
 			}
 		}
 

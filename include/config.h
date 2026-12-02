@@ -12,9 +12,10 @@
 #endif
 
 /* -------------------------------------------------------------------------
- * I2C / TWI Configuration
+ * I2C / TWI Configuration (388 kHz: TWBR = 11, TWSR = 0)
  * ------------------------------------------------------------------------- */
-#define TWI_CLOCK_HZ           400000UL
+#define TWI_TWBR_VALUE         11u
+#define TWI_CLOCK_HZ           388000UL
 #define OLED_I2C_ADDRESS       0x3Cu
 
 /* INA233 7-bit I2C addresses */
@@ -30,6 +31,11 @@
 #define INA233_REG_POWER            0x03u
 #define INA233_REG_CURRENT          0x89u
 #define INA233_REG_CALIBRATION      0xD4u
+#define INA233_REG_ADC_CONFIG       0xD0u /* P09-SAFETY */
+/* MFR_ADC_CONFIG (0xD0): default 0x4127 = [15:12]=0100, AVG=000(1), VBUSCT=001(204us), VSHCT=001(204us), MODE=111(cont).
+ * Set 0x4327 = [15:12]=0100, AVG=001(4), VBUSCT=100(1.1ms), VSHCT=100(1.1ms), MODE=111(cont shunt+bus).
+ * Update period = 4 * (1.1 ms + 1.1 ms) = 8.8 ms (<= 10 ms; rejects 28.8/57.6 kHz switching ripple). */
+#define INA233_ADC_AVG_CONFIG       0x4327u
 #define INA233_REG_MASK_ENABLE      0x06u
 #define INA233_REG_ALERT_LIMIT      0x07u
 #define INA233_REG_MANUFACTURER_ID  0xFEu
@@ -37,10 +43,16 @@
 #define INA233_REG_READ_EIN         0x86u
 #define INA233_REG_READ_VBUS        0x88u
 #define INA233_REG_READ_IIN         0x89u
+#define INA233_REG_CLEAR_EIN        0xD6u
 
-/* Shunt resistance: 3 x 100 mOhm in parallel = 33.333 mOhm */
-#define INA233_R_SHUNT_OHMS    0.033333333f
-#define INA233_I_MAX_AMPS      2.0f
+/* Nominal shunt = 33.3 mOhm; 0.00512/(50 uA * Rshunt) = 3075 -> 0x0C03.
+ * This gives 50 uA/bit current, 1.25 mW/bit power, and 1.25 mV/bit bus voltage. */
+#define INA233_CALIBRATION_VAL      0x0C03u
+#define INA233_VBUS_MV_NUM          5UL
+#define INA233_VBUS_MV_DEN          4UL
+#define INA233_CURRENT_LSB_PER_MA   20L
+#define INA233_POWER_MW_NUM         5UL
+#define INA233_POWER_MW_DEN         4UL
 
 /* Power-stage control is enabled only after safe-boot output latching. */
 #define POWER_STAGE_CONTROL_ENABLED 1u
@@ -62,36 +74,20 @@
 #define ENCODER_DT_BIT         PC2
 #define ENCODER_SWITCH_BIT     PC3
 
-/* Encoder sensitivity: 2 ticks per menu step, 1 tick per value step */
-#define ENCODER_MENU_DIVIDER   2
-#define ENCODER_VALUE_DIVIDER  1
+/* P01/P02/P07 - Unified encoder scaling and direction */
+#define ENC_TICKS_PER_ACTION 2
+#define ENC_DIR_SIGN (-1)
 
-/* -------------------------------------------------------------------------
- * Buzzer Configuration
- * Pin: PD4 (T0) via 47 Ohm series resistor (R46)
- * Target tone: 2.3 kHz (2304 Hz exact with 14.7456 MHz /64 prescaler)
- * Menu transition tone duration: 400 ms
- * ------------------------------------------------------------------------- */
+/* P03/P04/P05 - PD4 software tone generation via Timer2 overflow */
 #define BUZZER_DDR             DDRD
 #define BUZZER_PORT            PORTD
 #define BUZZER_PIN             PIND
 #define BUZZER_BIT             PD4
-#define BUZZER_FREQUENCY_HZ    2304UL
-#define BUZZER_BEEP_MS         400u
-
-/* Buzzer melody note definitions (frequency in Hz, duration in ms) */
-typedef struct {
-    uint16_t freq_hz;
-    uint16_t duration_ms;
-} buzzer_note_t;
-
-#define BUZZER_MELODY_NOTE_COUNT 4u
-#define BUZZER_NOTE_C6_HZ  1047UL
-#define BUZZER_NOTE_E6_HZ  1319UL
-#define BUZZER_NOTE_G6_HZ  1568UL
-#define BUZZER_NOTE_C7_HZ  2093UL
-#define BUZZER_NOTE_SHORT_MS 90u
-#define BUZZER_NOTE_LONG_MS  180u
+/* P06 - IR compensation and default capacity */
+#define R_INT_MOHM_LIION       120
+#define R_INT_MOHM_LIFEPO4     90
+#define CAP_DEFAULT_MAH_LIION    2500U /* P06-FIX */
+#define CAP_DEFAULT_MAH_LIFEPO4  1500U /* P06-FIX */
 
 /* -------------------------------------------------------------------------
  * Power Stages Pin Mapping
@@ -122,27 +118,89 @@ typedef struct {
 /* Total schematic channels */
 #define TOTAL_CHANNELS         4u
 
-/* PWM safety clamp: max duty ~94% */
+/* PWM safety clamp: max duty ~94% (8-bit equiv 240/256; 9-bit ICR1=511 -> 480/512) */
 #define PWM_MAX_DUTY           240u
+#define CHG_PWM_9BIT_TOP       511u  /* Timer1 Mode 14 ICR1=511 -> 28.800 kHz exact */
+#define CHG_OCR9_MAX           480u  /* ASSUMPTION: ~93.75% top-end duty until open-loop sweep refines it */
+#define CHG_DUTY_Q12_MAX       ((uint16_t)CHG_OCR9_MAX * 8u) /* 3840 = 240 * 16 (Q8.4 equiv) */
 
 /* -------------------------------------------------------------------------
- * Timer0 System Timebase Configuration
- * 1.000 ms tick: Prescaler=64, OCR0A=229 -> 14,745,600 / (64 * 230) = 1001.7 Hz
+ * Charging Control Plant Assumptions & PI Gain Derivation (T = 20 ms)
+ * Duty u is Q8.4 equivalent (1/4096 full-scale = 1/16 of 8-bit OCR, 1.221 mV/LSB @ 5V).
+ * ASSUMPTION: Vin_nom = 5000 mV, R_loop_nom = 490 mOhm -> K_nom = 40 mA/8bOCR = 2.50 mA/Q8.4.
+ * ASSUMPTION: R_loop_min = 250 mOhm (2xK_nom) -> K_max = 80 mA/8bOCR = 5.00 mA/Q8.4.
+ * ASSUMPTION: 0.5xK_nom -> K_low = 20 mA/8bOCR = 1.25 mA/Q8.4.
+ * CC PI (gains in 1/256 of Q8.4 per mA, i.e. Q8.12 accumulator):
+ *   Ki_tick = 20/256 = 0.078125 Q8.4/(mA*tick) (Ki = 3.906 Q8.4/(mA*s))
+ *   Kp      =  8/256 = 0.03125  Q8.4/mA
+ *   Check G = Ki*K*T, Kp*K:
+ *     0.5xK (1.25): G = 0.098, Kp*K = 0.039 -> dom pole z=0.907, 4tau=815 ms (< 1 s)
+ *     1.0xK (2.50): G = 0.195, Kp*K = 0.078 -> dom pole z=0.822, 4tau=408 ms (< 500 ms)
+ *     2.0xK (5.00): G = 0.391 (<= 0.4), Kp*K = 0.156 (<= 0.2) -> real poles, stable
+ * CV PI (K_v = K * R_int_est <= Vin/4096 = 1.221 mV/Q8.4; nom K_v = 2.50*0.12 = 0.30 mV/Q8.4):
+ *   Ki_v_tick = 48/256 = 0.1875 Q8.4/(mV*tick), Kp_v = 16/256 = 0.0625 Q8.4/mV
+ *   At K_v = 1.221: G_v = 0.229 (<= 0.4), Kp_v*K_v = 0.076 (<= 0.2). At 0.30: G_v = 0.056.
  * ------------------------------------------------------------------------- */
-#define TIMER0_PRESCALER       64UL
-#define TIMER0_OCR0A           229UL
-#define TIMER0_TICK_MS         1u
+#define CHG_VIN_EST_MV         5000u /* ASSUMPTION: nominal 5 V USB supply */
+#define CHG_VIN_SEED_MV        5300u /* ASSUMPTION: upper-bound Vin for zero-inrush feed-forward */
+#define CHG_R_LOOP_MIN_MOHM    250u  /* ASSUMPTION: worst-case minimum buck+cell loop resistance */
+#define CHG_R_LOOP_NOM_MOHM    490u  /* ASSUMPTION: nominal buck+cell loop resistance */
+#define CHG_CC_KP_Q8           8L
+#define CHG_CC_KI_TICK_Q8      20L
+#define CHG_CV_KP_Q8           16L
+#define CHG_CV_KI_TICK_Q8      48L
+#define CHG_I_SLEW_MA_PER_TICK 10u   /* <= 500 mA/s on 20 ms tick */
+#define CHG_SOFTSTART_STEP_Q4  256u  /* 16 8-bit counts/tick up to feed-forward below OCV */
+#define CHG_MODE_DWELL_MS      300u
+#define CHG_LIMITED_HOLD_MS    1000u
+#define CHG_TERM_MIN_RUN_MS    5000u
+#define CHG_OCP_HOLD_MS        100u
+#define CHG_OVP_CUT_MV         50u
+#define CHG_SAMPLE_MAX_AGE_MS  10u
+#define CHG_DT_MIN_US          15000UL
+#define CHG_DT_MAX_US          25000UL
 
-/* -------------------------------------------------------------------------
- * Battery Chemistry & Threshold Limits (in millivolts and milliamperes)
- * ------------------------------------------------------------------------- */
-#define BATT_PRESENCE_THRESHOLD_MV 1000u /* < 1.0 V treated as disconnected */
+/* Non-blocking FET dead-time (>= 5.0 ms physical on 1 ms tick) */
+#define CHANNEL_DEADTIME_MS    6u
 
-/* Per-channel chemistry configuration */
+typedef enum {
+    CH_MODE_OFF = 0,
+    CH_MODE_CHARGE,
+    CH_MODE_DISCHARGE
+} channel_mode_t;
+
+typedef enum {
+    MODE_OWNER_NONE = 0,
+    MODE_OWNER_CHARGE,
+    MODE_OWNER_DISCHARGE,
+    MODE_OWNER_STORAGE,
+    MODE_OWNER_CAPACITY
+} mode_owner_t;
+
+typedef enum {
+    STATE_IDLE = 0,
+    STATE_DISCONNECTED,
+    STATE_RUNNING,
+    STATE_DONE,
+    STATE_FAULT
+} channel_top_state_t;
+
+enum {
+    FAULT_NONE = 0u,
+    FAULT_OVP,
+    FAULT_OCP,
+    FAULT_UVP,
+    FAULT_OPEN,
+    FAULT_I2C,
+    FAULT_TIMEOUT
+};
+
+/* Per-channel battery chemistry configuration. */
 typedef struct {
     uint16_t v_full_mv;
     uint16_t v_storage_mv;
     uint16_t v_min_cutoff_mv;
+    uint16_t v_dsg_menu_max_mv;
     uint16_t v_trickle_enter_mv;
     uint16_t v_trickle_exit_mv;
     uint16_t i_trickle_ma;
@@ -151,15 +209,71 @@ typedef struct {
     const uint8_t  *soc_percent;
 } batt_chemistry_t;
 
+typedef struct {
+    volatile uint8_t *chg_port;
+    uint8_t chg_mask;
+    volatile uint8_t *tccr_a;
+    uint8_t com_mask;
+    volatile uint8_t *ocr_reg;
+    volatile uint8_t *dsg_port;
+    uint8_t dsg_mask;
+    uint8_t ina233_addr;
+    PGM_P   name_p;
+    batt_chemistry_t chem;
+} ChannelDesc_t;
+
+typedef struct {
+    channel_top_state_t top_state;
+    mode_owner_t owner;
+    uint32_t cycle_start_ms;
+    uint32_t cycle_elapsed_ms;
+    uint32_t last_dsg_step_ms;
+    uint16_t v_bat_mv;
+    int16_t  i_bat_ma;
+    uint16_t selected_current_ma;
+    uint8_t  selected_cutoff_idx;
+    uint8_t  i2c_fail_count;
+    uint8_t  fault_code;
+    bool     sample_valid;
+} ChannelState_t;
+
+extern ChannelState_t g_channels[ACTIVE_CHANNELS];
+
+void Channel_GetDesc(uint8_t channel, ChannelDesc_t *out);
+void Channel_GetChemistry(uint8_t channel, batt_chemistry_t *out);
+bool Channel_SetMode(uint8_t channel, channel_mode_t mode);
+void Channel_StartMode(uint8_t channel, mode_owner_t owner, uint16_t current_ma, uint16_t cutoff_mv);
+void Channel_StopMode(uint8_t channel);
+void Channel_ResetCycleTimer(uint8_t channel);
+uint32_t Channel_GetCycleElapsedMs(uint8_t channel);
+
+/* -------------------------------------------------------------------------
+ * Timer0 System Timebase Configuration (19.2 kHz Exact)
+ * Prescaler = 8, OCR0A = 95 -> 14,745,600 / (8 * 96) = 19,200 Hz EXACT
+ * 1.000 ms accumulator: acc += 1000; if (acc >= 19200) { acc -= 19200; ms++; }
+ * ------------------------------------------------------------------------- */
+#define TIMER0_PRESCALER       8UL
+#define TIMER0_OCR0A           95u
+#define TIMER0_FREQ_HZ         19200u
+#define TIMER0_TICK_INC        1000u
+
+/* -------------------------------------------------------------------------
+ * Battery Chemistry & Threshold Limits (in millivolts and milliamperes)
+ * ------------------------------------------------------------------------- */
+#define BATT_PRESENCE_THRESHOLD_MV 1000u /* < 1.0 V treated as disconnected */
+
 /* CH1 (Li-Ion): Full 4.20V | Storage 3.80V | Cutoff 3.00V | Trickle <2.80V -> 3.00V */
 #define CH1_FULL_CHARGE_MV     4200u
 #define CH1_STORAGE_MV         3800u
 #define CH1_SAFE_CUTOFF_MV     3000u
+#define CH1_DSG_MENU_MAX_MV    4000u
 #define CH1_TRICKLE_ENTER_MV   2800u
 #define CH1_TRICKLE_EXIT_MV    3000u
 #define CH1_TRICKLE_CURRENT_MA 100u
 
 #define CH1_SOC_LUT_COUNT 7u
+#define CH1_SOC_VOLTAGE_LUT { 3000u, 3500u, 3700u, 3800u, 3950u, 4100u, 4200u }
+#define CH1_SOC_PERCENT_LUT { 0u, 10u, 25u, 50u, 75u, 90u, 100u }
 extern const uint16_t CH1_SOC_VOLTAGE_MV[CH1_SOC_LUT_COUNT] PROGMEM;
 extern const uint8_t  CH1_SOC_PERCENT[CH1_SOC_LUT_COUNT] PROGMEM;
 
@@ -167,16 +281,58 @@ extern const uint8_t  CH1_SOC_PERCENT[CH1_SOC_LUT_COUNT] PROGMEM;
 #define CH2_FULL_CHARGE_MV     3650u
 #define CH2_STORAGE_MV         3300u
 #define CH2_SAFE_CUTOFF_MV     2500u
+#define CH2_DSG_MENU_MAX_MV    3500u
 #define CH2_TRICKLE_ENTER_MV   2300u
 #define CH2_TRICKLE_EXIT_MV    2500u
 #define CH2_TRICKLE_CURRENT_MA 100u
 
 #define CH2_SOC_LUT_COUNT 7u
+#define CH2_SOC_VOLTAGE_LUT { 2500u, 3000u, 3200u, 3280u, 3330u, 3450u, 3650u }
+#define CH2_SOC_PERCENT_LUT { 0u, 10u, 20u, 50u, 80u, 95u, 100u }
 extern const uint16_t CH2_SOC_VOLTAGE_MV[CH2_SOC_LUT_COUNT] PROGMEM;
 extern const uint8_t  CH2_SOC_PERCENT[CH2_SOC_LUT_COUNT] PROGMEM;
 
-/* Storage deadband: +/-0.02 V */
+/* CH3 / CH4 Configurable Chemistry Defaults (overridable via build flags) */
+#ifndef CH3_FULL_CHARGE_MV
+#define CH3_FULL_CHARGE_MV     CH1_FULL_CHARGE_MV
+#define CH3_STORAGE_MV         CH1_STORAGE_MV
+#define CH3_SAFE_CUTOFF_MV     CH1_SAFE_CUTOFF_MV
+#define CH3_DSG_MENU_MAX_MV    CH1_DSG_MENU_MAX_MV
+#define CH3_TRICKLE_ENTER_MV   CH1_TRICKLE_ENTER_MV
+#define CH3_TRICKLE_EXIT_MV    CH1_TRICKLE_EXIT_MV
+#define CH3_TRICKLE_CURRENT_MA CH1_TRICKLE_CURRENT_MA
+#define CH3_SOC_LUT_COUNT      CH1_SOC_LUT_COUNT
+#define CH3_SOC_VOLTAGE_MV     CH1_SOC_VOLTAGE_MV
+#define CH3_SOC_PERCENT        CH1_SOC_PERCENT
+#endif
+
+#ifndef CH4_FULL_CHARGE_MV
+#define CH4_FULL_CHARGE_MV     CH2_FULL_CHARGE_MV
+#define CH4_STORAGE_MV         CH2_STORAGE_MV
+#define CH4_SAFE_CUTOFF_MV     CH2_SAFE_CUTOFF_MV
+#define CH4_DSG_MENU_MAX_MV    CH2_DSG_MENU_MAX_MV
+#define CH4_TRICKLE_ENTER_MV   CH2_TRICKLE_ENTER_MV
+#define CH4_TRICKLE_EXIT_MV    CH2_TRICKLE_EXIT_MV
+#define CH4_TRICKLE_CURRENT_MA CH2_TRICKLE_CURRENT_MA
+#define CH4_SOC_LUT_COUNT      CH2_SOC_LUT_COUNT
+#define CH4_SOC_VOLTAGE_MV     CH2_SOC_VOLTAGE_MV
+#define CH4_SOC_PERCENT        CH2_SOC_PERCENT
+#endif
+
+#define DSG_CUTOFF_STEP_MV     100u
+
+/* Storage deadband: +/-0.02 V, settle 200 ms */
 #define STORAGE_DEADBAND_MV    20u
+#define STORAGE_SETTLE_MS      200u
+
+/* Scheduler & Capacity timings */
+#define CAPACITY_OCV_PAUSE_MS  2000u
+#define CAPACITY_EIN_POLL_MS   1000u
+#define TELEMETRY_PERIOD_MS    50u
+#define CONTROL_PERIOD_MS      20u
+#define DISCHARGE_PERIOD_MS    50u
+#define GUI_PERIOD_MS          100u
+#define I2C_FAULT_LIMIT        3u
 
 /* GUI current range */
 #define CHG_CURRENT_MIN_MA     100u
@@ -184,6 +340,7 @@ extern const uint8_t  CH2_SOC_PERCENT[CH2_SOC_LUT_COUNT] PROGMEM;
 #define CHG_CURRENT_STEP_MA    100u
 #define CHG_CURRENT_DEFAULT_MA 500u
 #define CHG_CUTOFF_CURRENT_MA  50u
+#define CHG_CV_TERMINATION_MS  3000u
 
 /* -------------------------------------------------------------------------
  * Charging State Machine
@@ -193,6 +350,7 @@ typedef enum {
     CHG_STATE_TRICKLE,
     CHG_STATE_CC,
     CHG_STATE_CV,
+    CHG_STATE_LIMITED,
     CHG_STATE_DONE,
     CHG_STATE_FAULT
 } charging_state_t;
@@ -203,6 +361,7 @@ typedef enum {
 typedef enum {
     DSG_STATE_IDLE = 0,
     DSG_STATE_ACTIVE,
+    DSG_STATE_REST_CHECK,
     DSG_STATE_DONE,
     DSG_STATE_FAULT
 } discharging_state_t;
@@ -232,9 +391,9 @@ typedef enum {
  * System timebase (provided by main.c / timer0 ISR)
  * ------------------------------------------------------------------------- */
 extern volatile uint32_t g_sys_millis;
-extern volatile uint32_t g_sys_micros;
 
 uint32_t sys_millis(void);
-uint32_t sys_micros(void);
 
 #endif /* CONFIG_H */
+
+/* P01 P02 P04 P06 P07 */

@@ -2,11 +2,9 @@
 
 #include "twi.h"
 
-bool ina233_device_init(ina233_device_t *device, uint8_t address,
-	float r_shunt, float i_max)
+bool ina233_device_init(ina233_device_t *device, uint8_t address)
 {
-	(void)r_shunt;
-	(void)i_max;
+	uint16_t calibration_readback;
 
 	if (device == 0) {
 		return false;
@@ -17,14 +15,20 @@ bool ina233_device_init(ina233_device_t *device, uint8_t address,
 		return false;
 	}
 
-	/* Spec: Shunt = 0.0333 Ohm, Max current = 1.5 A -> Current_LSB = 50 uA/bit (0.00005 A/bit)
-	 * MFR_CALIBRATION (0xD4) = 0x0C03 (trunc(0.00512 / (0.00005 * 0.0333)) = 3075) */
-	if (!twi_write_register_word(address, INA233_REG_CALIBRATION, 0x0C03u)) {
+	/* 0.00512 / (50 uA * 33.3 mOhm) = 3075 -> MFR_CALIBRATION = 0x0C03 */
+	if (!twi_write_register_word(address, INA233_REG_CALIBRATION, INA233_CALIBRATION_VAL)) {
 		return false;
+	}
+	if (!twi_read_register_word(address, INA233_REG_CALIBRATION, &calibration_readback)
+		|| calibration_readback != INA233_CALIBRATION_VAL) {
+		return false;
+	}
+	/* MFR_ADC_CONFIG (0xD0): 0x4327 -> continuous shunt+bus, 1.1 ms each, AVG=4 (~8.8 ms) */
+	if (!twi_write_register_word(address, INA233_REG_ADC_CONFIG, INA233_ADC_AVG_CONFIG)) {
+		return false; /* P09-SAFETY: never enable without averaged telemetry */
 	}
 
 	device->address = address;
-	device->current_lsb = 0.00005f;
 	device->initialized = true;
 	return true;
 }
@@ -43,6 +47,7 @@ bool ina233_read_sample(const ina233_device_t *device,
 	ina233_raw_sample_t *sample)
 {
 	ina233_raw_sample_t next = {0};
+	uint16_t raw_i = 0u;
 
 	if (device == 0 || !device->initialized || sample == 0) {
 		return false;
@@ -50,15 +55,15 @@ bool ina233_read_sample(const ina233_device_t *device,
 
 	/* READ_VBUS (0x88) and READ_IIN (0x89) */
 	if (!ina233_read_register(device, INA233_REG_BUS_VOLTAGE, &next.bus_voltage_raw)
-		|| !ina233_read_register(device, INA233_REG_CURRENT, &next.current_raw)) {
+		|| !ina233_read_register(device, INA233_REG_CURRENT, &raw_i)) {
 		return false;
 	}
 
-	/* READ_VBUS: 1.25 mV/bit */
-	next.bus_voltage_v = (float)next.bus_voltage_raw * 0.00125f;
-
-	/* READ_IIN: signed 16-bit * 0.05 mA/bit */
-	next.current_ma = (float)((int16_t)next.current_raw) * 0.05f;
+	next.current_raw = (int16_t)raw_i;
+	/* READ_VBUS: 1.25 mV/bit = (raw * 5) / 4 */
+	next.bus_voltage_mv = (uint16_t)(((uint32_t)next.bus_voltage_raw * INA233_VBUS_MV_NUM) / INA233_VBUS_MV_DEN);
+	/* READ_IIN: 50 uA/bit = raw / 20 mA */
+	next.current_ma = (int16_t)((int32_t)next.current_raw / INA233_CURRENT_LSB_PER_MA);
 
 	*sample = next;
 	return true;
@@ -66,50 +71,38 @@ bool ina233_read_sample(const ina233_device_t *device,
 
 bool ina233_read_ein(const ina233_device_t *device, ina233_energy_t *energy)
 {
-	uint8_t block[6];
-	uint8_t actual_length = 0u;
+	uint8_t buf[7];
 
 	if (device == 0 || !device->initialized || energy == 0) {
 		return false;
 	}
 
-	/* READ_EIN (0x86): 6-byte PMBus block read */
-	if (!twi_read_block(device->address, INA233_REG_READ_EIN,
-		block, 6u, &actual_length) || actual_length < 6u) {
+	/* READ_EIN (0x86): 7-byte SMBus block (buf[0] == 6) */
+	if (!twi_read_block(device->address, INA233_REG_READ_EIN, buf, (uint8_t)sizeof(buf))
+		|| buf[0] != 6u) {
 		return false;
 	}
 
-	/* Byte 0-1: Accumulator (16-bit, unsigned, LSB first)
-	 * Byte 2:   Power accumulator rollover count (8-bit)
-	 * Byte 3-5: Sample count (24-bit, LSB first) */
-	uint16_t acc = (uint16_t)block[0] | ((uint16_t)block[1] << 8);
-	uint32_t roll = (uint32_t)block[2];
-	uint32_t sc = (uint32_t)block[3]
-		| ((uint32_t)block[4] << 8)
-		| ((uint32_t)block[5] << 16);
+	/* buf[1..2]: Accumulator (16-bit LE)
+	 * buf[3]:    Rollover count (8-bit)
+	 * buf[4..6]: Sample count (24-bit LE) */
+	uint16_t acc = (uint16_t)buf[1] | ((uint16_t)buf[2] << 8);
+	uint32_t roll = (uint32_t)buf[3];
+	uint32_t sc = (uint32_t)buf[4]
+		| ((uint32_t)buf[5] << 8)
+		| ((uint32_t)buf[6] << 16);
 
-	energy->accumulator_16bit = acc;
-	energy->rollover_count = (uint8_t)roll;
+	energy->raw_power_sum = (roll << 16) | (uint32_t)acc;
 	energy->sample_count = sc;
-	energy->raw_power_sum = (roll * 65536UL) + (uint32_t)acc;
-
-	if (sc > 0u) {
-		/* Power_LSB = 25 * Current_LSB = 1.25 mW/bit = 0.00125 W/bit */
-		energy->avg_power_w = ((float)energy->raw_power_sum / (float)sc) * 0.00125f;
-	} else {
-		energy->avg_power_w = 0.0f;
-	}
-
-	energy->energy_wh = 0.0f;
-	energy->v_avg = 0.0f;
-	energy->capacity_mah = 0u;
 
 	return true;
 }
 
 bool ina233_reset_ein(const ina233_device_t *device)
 {
-	ina233_energy_t dummy;
-	/* Reading READ_EIN automatically clears accumulator and sample count in INA233 */
-	return ina233_read_ein(device, &dummy);
+	if (device == 0 || !device->initialized) {
+		return false;
+	}
+	/* Clear energy accumulator via PMBus CLEAR_EIN (0xD6) */
+	return twi_send_command(device->address, INA233_REG_CLEAR_EIN);
 }

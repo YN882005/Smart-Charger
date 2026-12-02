@@ -60,9 +60,11 @@ per channel.
 | CH3 | U8 | 0x41 | Configurable | -- | -- | -- | -- |
 | CH4 | U9 | 0x44 | Configurable | -- | -- | -- | -- |
 
-Each INA233 uses a 33.3 mOhm shunt, a 50 uA current LSB, and a 1.25 mW power
-LSB. The calibration register is initialized to `0x0C03`, corresponding to the
-specified shunt and current scale.
+Each INA233 uses a nominal 33.3 mOhm shunt and a 50 uA current LSB. The TI
+calibration equation gives `0.00512 / (50 uA * 33.3 mOhm) = 3075` (`0x0C03`).
+Firmware writes this value and verifies the calibration-register readback at
+startup. The 1.25 mW power LSB and 1.25 mV bus-voltage LSB follow the INA233
+scaling.
 
 State of charge is calculated from channel-specific flash-based lookup tables.
 A voltage below 1.0 V with the FETs off is reported as disconnected.
@@ -221,6 +223,17 @@ To build and run the firmware test target:
 ```sh
 make test
 ```
+
+For troubleshooting, build a display-only diagnostic image:
+
+```sh
+make diagnostic
+```
+
+`build/firmware_diag.hex` shows the selected current (`S`), controller
+reference (`R`), measured battery voltage in mV, PWM command (`P`, 0-240), and
+charge state on the dashboard's bottom rows. Charging protections remain
+enabled; this image replaces the cycle-timer display while active.
 
 To clean generated files:
 

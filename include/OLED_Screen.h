@@ -14,7 +14,9 @@ bool oled_screen_clear(void);
 /* Screen rendering and user-interaction functions */
 void oled_screen_handle_encoder_event(encoder_event_t event);
 bool oled_screen_render(const bool sample_valid[INA233_CHANNEL_COUNT],
-	const ina233_raw_sample_t samples[INA233_CHANNEL_COUNT], bool alert_active);
+	const ina233_raw_sample_t samples[INA233_CHANNEL_COUNT],
+	const int16_t average_current_ma[INA233_CHANNEL_COUNT], bool alert_active);
+bool oled_screen_task(void);
 
 /* Backwards-compatibility aliases */
 #define ssd1306_init oled_screen_init

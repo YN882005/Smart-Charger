@@ -1,165 +1,192 @@
 #include "Buzzer.h"
 
-#include <avr/interrupt.h>
 #include <avr/io.h>
+#include <avr/interrupt.h>
+#include <avr/pgmspace.h>
 #include <util/atomic.h>
 
 #include "config.h"
 
-static volatile uint8_t s_half_period_ticks = 0u;
-static volatile bool s_is_active = false;
+typedef struct {
+	uint8_t div_n;
+	uint16_t ms;
+	uint8_t gap_ms;
+} Note_t;
 
-static const buzzer_note_t *s_melody_notes = 0;
-static uint8_t s_melody_count = 0u;
-static uint8_t s_melody_index = 0u;
-static uint32_t s_note_start_ms = 0u;
-static uint16_t s_note_duration_ms = 0u;
+volatile uint16_t g_buzzer_phase_inc = 0u;
+static volatile uint8_t s_tone_counter;
+static volatile uint8_t s_tone_n;
+static volatile bool s_tone_enabled;
 
-/* Standard 4-note celebratory completion melody */
-static const buzzer_note_t s_complete_melody[BUZZER_MELODY_NOTE_COUNT] = {
-	{ (uint16_t)BUZZER_NOTE_C6_HZ, (uint16_t)BUZZER_NOTE_SHORT_MS },
-	{ (uint16_t)BUZZER_NOTE_E6_HZ, (uint16_t)BUZZER_NOTE_SHORT_MS },
-	{ (uint16_t)BUZZER_NOTE_G6_HZ, (uint16_t)BUZZER_NOTE_SHORT_MS },
-	{ (uint16_t)BUZZER_NOTE_C7_HZ, (uint16_t)BUZZER_NOTE_LONG_MS  }
+static const Note_t s_startup_melody[] PROGMEM = {
+	{55u, 100u, 0u}, {44u, 100u, 0u}, {37u, 100u, 0u}, {28u, 200u, 0u}
+};
+static const Note_t s_complete_melody[] PROGMEM = {
+	{44u, 150u, 20u}, {37u, 180u, 20u}, {28u, 260u, 20u},
+	{22u, 300u, 20u}, {18u, 530u, 0u}
+};
+static const Note_t s_mode_start_melody[] PROGMEM = {
+	{44u, 80u, 0u}, {37u, 100u, 0u}, {28u, 100u, 0u}, {18u, 120u, 0u}
+};
+static const Note_t s_battery_inserted_melody[] PROGMEM = {
+	{37u, 90u, 0u}, {28u, 100u, 0u}, {18u, 110u, 0u}
 };
 
-/* Compare Match B ISR: toggles PD4 at the programmed half-period */
-ISR(TIMER0_COMPB_vect)
+typedef enum {
+	MELODY_IDLE = 0,
+	MELODY_TONE,
+	MELODY_GAP
+} melody_phase_t;
+
+static const Note_t *s_melody;
+static uint8_t s_melody_count;
+static uint8_t s_note_index;
+static uint32_t s_phase_start_ms;
+static melody_phase_t s_phase;
+static bool s_melody_busy;
+
+ISR(TIMER2_OVF_vect)
 {
-	if (!s_is_active || s_half_period_ticks == 0u) {
-		TIMSK0 &= (uint8_t)~_BV(OCIE0B);
-		PORTD &= (uint8_t)~_BV(BUZZER_BIT);
+	if (!s_tone_enabled) {
 		return;
 	}
-
-	/* Toggle PD4 pin directly using PIN register */
-	PIND = _BV(BUZZER_BIT);
-
-	/* Advance OCR0B for next toggle.
-	 * Timer0 counts 0 to 229 (CTC mode with TOP=OCR0A=229). */
-	uint16_t next = (uint16_t)OCR0B + s_half_period_ticks;
-	if (next >= 230u) {
-		next -= 230u;
+	s_tone_counter++;
+	if (s_tone_counter >= s_tone_n) {
+		s_tone_counter = 0u;
+		BUZZER_PORT ^= _BV(BUZZER_BIT);
 	}
-	OCR0B = (uint8_t)next;
+}
+
+static void tone_start(uint8_t div_n)
+{
+	s_tone_counter = 0u;
+	s_tone_n = div_n;
+	s_tone_enabled = true;
+	BUZZER_PORT &= (uint8_t)~_BV(BUZZER_BIT);
+	TIMSK2 |= _BV(TOIE2);
+}
+
+static void tone_stop(void)
+{
+	TIMSK2 &= (uint8_t)~_BV(TOIE2);
+	s_tone_enabled = false;
+	s_tone_counter = 0u;
+	BUZZER_PORT &= (uint8_t)~_BV(BUZZER_BIT);
+}
+
+static void start_melody(const Note_t *melody, uint8_t count)
+{
+	s_melody = melody;
+	s_melody_count = count;
+	s_note_index = 0u;
+	s_phase = MELODY_TONE;
+	s_phase_start_ms = sys_millis();
+	s_melody_busy = true;
+	tone_start(pgm_read_byte(&melody[0].div_n));
+}
+
+void Buzzer_CancelMelody(void)
+{
+	tone_stop();
+	s_melody = 0;
+	s_melody_count = 0u;
+	s_note_index = 0u;
+	s_phase = MELODY_IDLE;
+	s_melody_busy = false;
 }
 
 void buzzer_init(void)
 {
-	/* Configure PD4 as output and drive LOW initially */
+	Buzzer_CancelMelody();
 	BUZZER_DDR |= _BV(BUZZER_BIT);
-	BUZZER_PORT &= (uint8_t)~_BV(BUZZER_BIT);
-
-	s_half_period_ticks = 0u;
-	s_is_active = false;
-	s_melody_notes = 0;
-	s_melody_count = 0u;
-	s_melody_index = 0u;
-	s_note_start_ms = 0u;
-	s_note_duration_ms = 0u;
+	g_buzzer_phase_inc = 0u;
 }
 
-static void buzzer_start_tone(uint16_t freq_hz, uint16_t duration_ms)
+void Buzzer_PlayStartup(void)
 {
-	if (freq_hz == 0u || duration_ms == 0u) {
+	start_melody(s_startup_melody, 4u);
+}
+
+void Buzzer_PlayModeStart(void)
+{
+	start_melody(s_mode_start_melody, 4u);
+}
+
+void Buzzer_PlayBatteryInserted(void)
+{
+	start_melody(s_battery_inserted_melody, 3u);
+}
+
+void Buzzer_PlayComplete(void)
+{
+	if (s_melody_busy && s_melody == s_complete_melody) {
 		return;
 	}
-
-	/* Calculate half-period in Timer0 ticks:
-	 * Timer0 clock = 14,745,600 / 64 = 230,400 Hz.
-	 * Half-period ticks = 230,400 / (2 * freq) = 115,200 / freq. */
-	uint32_t ticks = 115200UL / (uint32_t)freq_hz;
-	if (ticks == 0u) {
-		ticks = 1u;
-	} else if (ticks > 229u) {
-		ticks = 229u;
-	}
-
-	ATOMIC_BLOCK(ATOMIC_RESTORESTATE) {
-		s_half_period_ticks = (uint8_t)ticks;
-		s_note_start_ms = sys_millis();
-		s_note_duration_ms = duration_ms;
-		s_is_active = true;
-
-		/* Initialize OCR0B ahead of current TCNT0 */
-		uint16_t next = (uint16_t)TCNT0 + s_half_period_ticks;
-		if (next >= 230u) {
-			next -= 230u;
-		}
-		OCR0B = (uint8_t)next;
-		TIFR0 |= _BV(OCF0B);
-		TIMSK0 |= _BV(OCIE0B);
-	}
-}
-
-static void buzzer_stop_tone(void)
-{
-	ATOMIC_BLOCK(ATOMIC_RESTORESTATE) {
-		s_is_active = false;
-		s_half_period_ticks = 0u;
-		TIMSK0 &= (uint8_t)~_BV(OCIE0B);
-		PORTD &= (uint8_t)~_BV(BUZZER_BIT);
-	}
-}
-
-void buzzer_beep(uint16_t duration_ms)
-{
-	s_melody_notes = 0;
-	s_melody_count = 0u;
-	s_melody_index = 0u;
-	buzzer_start_tone((uint16_t)BUZZER_FREQUENCY_HZ, duration_ms);
-}
-
-void Buzzer_PlayMenuBeep(void)
-{
-	buzzer_beep((uint16_t)BUZZER_BEEP_MS);
-}
-
-void buzzer_play_melody(const buzzer_note_t *notes, uint8_t count)
-{
-	if (notes == 0 || count == 0u) {
-		return;
-	}
-
-	s_melody_notes = notes;
-	s_melody_count = count;
-	s_melody_index = 0u;
-	buzzer_start_tone(notes[0].freq_hz, notes[0].duration_ms);
+	start_melody(s_complete_melody, 5u);
 }
 
 void Buzzer_PlayCompleteMelody(void)
 {
-	buzzer_play_melody(s_complete_melody, BUZZER_MELODY_NOTE_COUNT);
+	Buzzer_PlayComplete();
+}
+
+void buzzer_beep(uint16_t duration_ms)
+{
+	(void)duration_ms;
 }
 
 void buzzer_play_complete_melody(void)
 {
-	Buzzer_PlayCompleteMelody();
+	Buzzer_PlayComplete();
 }
 
 bool buzzer_is_beeping(void)
 {
-	return s_is_active;
+	return s_melody_busy || s_tone_enabled;
+}
+
+void buzzer_tick_1ms_isr(void)
+{
+	/* State machine is advanced cooperatively by buzzer_task(). */
 }
 
 void buzzer_task(void)
 {
-	if (!s_is_active) {
+	if (!s_melody_busy) {
 		return;
 	}
 
-	uint32_t now = sys_millis();
-	if (now - s_note_start_ms >= (uint32_t)s_note_duration_ms) {
-		if (s_melody_notes != 0 && (s_melody_index + 1u) < s_melody_count) {
-			/* Advance to next melody note */
-			s_melody_index++;
-			buzzer_start_tone(s_melody_notes[s_melody_index].freq_hz,
-				s_melody_notes[s_melody_index].duration_ms);
-		} else {
-			/* Melody or single tone finished */
-			s_melody_notes = 0;
-			s_melody_count = 0u;
-			buzzer_stop_tone();
+	uint32_t elapsed = (uint32_t)(sys_millis() - s_phase_start_ms);
+
+	if (s_phase == MELODY_TONE) {
+		uint16_t duration = pgm_read_word(&s_melody[s_note_index].ms);
+		if (elapsed >= duration) {
+			uint8_t gap = pgm_read_byte(&s_melody[s_note_index].gap_ms);
+			if (gap > 0u) {
+				tone_stop();
+				s_phase = MELODY_GAP;
+				s_phase_start_ms = sys_millis();
+			} else if ((uint8_t)(s_note_index + 1u) < s_melody_count) {
+				s_note_index++;
+				s_phase_start_ms = sys_millis();
+				tone_start(pgm_read_byte(&s_melody[s_note_index].div_n));
+			} else {
+				Buzzer_CancelMelody();
+			}
+		}
+
+		/* P03 P04 P05 */
+	} else if (s_phase == MELODY_GAP) {
+		uint8_t gap = pgm_read_byte(&s_melody[s_note_index].gap_ms);
+		if (elapsed >= gap) {
+			if ((uint8_t)(s_note_index + 1u) < s_melody_count) {
+				s_note_index++;
+				s_phase = MELODY_TONE;
+				s_phase_start_ms = sys_millis();
+				tone_start(pgm_read_byte(&s_melody[s_note_index].div_n));
+			} else {
+				Buzzer_CancelMelody();
+			}
 		}
 	}
 }

@@ -1,7 +1,6 @@
 #include "OLED_Screen.h"
 
 #include <avr/pgmspace.h>
-#include <stdio.h>
 #include <string.h>
 
 #include "Buzzer.h"
@@ -9,19 +8,18 @@
 #include "Discharging.h"
 #include "Storage.h"
 #include "Capacity.h"
+#include "Battery.h"
 #include "Encoder.h"
 #include "config.h"
 #include "twi.h"
 
-/* Externs from main.c */
-extern bool g_charging_active[TOTAL_CHANNELS];
-extern bool g_discharging_active[TOTAL_CHANNELS];
-extern bool g_storage_active[TOTAL_CHANNELS];
-extern bool g_capacity_active[TOTAL_CHANNELS];
+/* No direct global active flag externs needed; uses Channel_* API */
 
 #define SSD1306_WIDTH      128u
 #define SSD1306_PAGE_COUNT 8u
+#define OLED_CHUNK_BYTES   16u /* <= 0.6 ms per TWI chunk @ 388 kHz */
 #define BATTERY_WIDTH      20u
+#define DASH_VOLTAGE_AVG_SAMPLES 4u
 
 /* -------------------------------------------------------------------------
  * PROGMEM 5x7 ASCII Font (subset covering 0-9, A-Z, punctuation)
@@ -143,13 +141,24 @@ static uint8_t  g_chg_flow_step = 0u;
 static uint32_t g_anim_500ms_timer = 0u;
 static bool     g_dsg_blink = false;
 
-/* Elapsed cycle tracking */
-static uint32_t g_cycle_start_millis[INA233_CHANNEL_COUNT] = {0u, 0u};
-static bool     g_cycle_running[INA233_CHANNEL_COUNT] = {false, false};
-static uint32_t g_cycle_locked_time[INA233_CHANNEL_COUNT] = {0u, 0u};
-
 static uint8_t page_buffer[SSD1306_WIDTH];
 static bool display_ready = false;
+
+/* Non-blocking chunked flush state */
+static bool        s_flush_active = false;
+static uint8_t     s_flush_page = 0u;
+static uint8_t     s_flush_col = 0u;
+static ui_screen_t s_flush_screen = UI_SCREEN_MAIN;
+static bool        s_dash_is_disc[2];
+static uint16_t    s_dash_v_mv[2];
+static int16_t     s_dash_i_ma[2];
+static uint8_t     s_dash_soc[2];
+static uint8_t     s_dash_segs[2];
+static PGM_P       s_dash_badge[2];
+static uint16_t    s_dash_voltage_history[INA233_CHANNEL_COUNT][DASH_VOLTAGE_AVG_SAMPLES];
+static uint32_t    s_dash_voltage_sum[INA233_CHANNEL_COUNT];
+static uint8_t     s_dash_voltage_count[INA233_CHANNEL_COUNT];
+static uint8_t     s_dash_voltage_next[INA233_CHANNEL_COUNT];
 
 static uint8_t glyph_index(char character)
 {
@@ -176,46 +185,94 @@ static uint8_t glyph_index(char character)
 	return 0u;
 }
 
-static void draw_text_to_page_part(uint8_t col_start, const char *str, uint8_t vertical_offset, bool overflow)
+static uint8_t draw_char_part(uint8_t col, char character, uint8_t vertical_offset, bool overflow)
 {
-	uint8_t col = col_start;
-	while (*str != '\0' && (uint16_t)col + 5u <= SSD1306_WIDTH) {
-		uint8_t glyph = glyph_index(*str++);
-		for (uint8_t i = 0u; i < 5u; ++i) {
-			uint8_t column = pgm_read_byte(&font5x7[glyph][i]);
-			page_buffer[col++] = overflow
+	if ((uint16_t)col + 5u > SSD1306_WIDTH) {
+		return col;
+	}
+	uint8_t glyph = glyph_index(character);
+	for (uint8_t i = 0u; i < 5u; ++i) {
+		uint8_t column = pgm_read_byte(&font5x7[glyph][i]);
+		if (vertical_offset != 0u) {
+			column = overflow
 				? (uint8_t)(column >> (8u - vertical_offset))
 				: (uint8_t)(column << vertical_offset);
 		}
-		if (col < SSD1306_WIDTH) {
-			page_buffer[col++] = 0x00u;
-		}
+		page_buffer[col++] = column;
 	}
+	if (col < SSD1306_WIDTH) {
+		page_buffer[col++] = 0x00u;
+	}
+	return col;
 }
 
-static void draw_text_to_page_offset(uint8_t col_start, const char *str, uint8_t vertical_offset)
+static uint8_t draw_text_part(uint8_t col, const char *str, uint8_t vertical_offset, bool overflow)
 {
-	draw_text_to_page_part(col_start, str, vertical_offset, false);
+	while (*str != '\0' && (uint16_t)col + 5u <= SSD1306_WIDTH) {
+		col = draw_char_part(col, *str++, vertical_offset, overflow);
+	}
+	return col;
 }
 
-static void draw_text_to_page(uint8_t col_start, const char *str)
-{
-	draw_text_to_page_offset(col_start, str, 0u);
-}
-
-static void draw_text_p_to_page(uint8_t col_start, PGM_P str_p)
+static uint8_t draw_text_p_to_page(uint8_t col_start, PGM_P str_p)
 {
 	uint8_t col = col_start;
 	char c;
-	while ((c = pgm_read_byte(str_p++)) != '\0' && (uint16_t)col + 5u <= SSD1306_WIDTH) {
-		uint8_t glyph = glyph_index(c);
-		for (uint8_t i = 0u; i < 5u; ++i) {
-			page_buffer[col++] = pgm_read_byte(&font5x7[glyph][i]);
-		}
-		if (col < SSD1306_WIDTH) {
-			page_buffer[col++] = 0x00u;
+	while ((c = (char)pgm_read_byte(str_p++)) != '\0' && (uint16_t)col + 5u <= SSD1306_WIDTH) {
+		col = draw_char_part(col, c, 0u, false);
+	}
+	return col;
+}
+
+static uint8_t fmt_u32(char *buf, uint32_t val, uint8_t min_width, char pad)
+{
+	char rev[10];
+	uint8_t n = 0u;
+	uint8_t pos = 0u;
+
+	if (val == 0u) {
+		rev[n++] = '0';
+	} else {
+		while (val > 0u && n < (uint8_t)sizeof(rev)) {
+			rev[n++] = (char)('0' + (uint8_t)(val % 10UL));
+			val /= 10UL;
 		}
 	}
+
+	/* P02 P04 P06 */
+
+	while (n + pos < min_width) {
+		buf[pos++] = pad;
+	}
+	while (n > 0u) {
+		buf[pos++] = rev[--n];
+	}
+	buf[pos] = '\0';
+	return pos;
+}
+
+static uint8_t draw_u32(uint8_t col, uint32_t val, uint8_t min_width, char pad)
+{
+	char num[11];
+	fmt_u32(num, val, min_width, pad);
+	return draw_text_part(col, num, 0u, false);
+}
+
+static uint8_t draw_mv_as_v(uint8_t col, uint16_t mv)
+{
+	col = draw_u32(col, (uint32_t)(mv / 1000u), 1u, '0');
+	col = draw_char_part(col, '.', 0u, false);
+	col = draw_u32(col, (uint32_t)((mv % 1000u) / 10u), 2u, '0');
+	col = draw_char_part(col, 'V', 0u, false);
+	return col;
+}
+
+static uint8_t draw_ma(uint8_t col, int16_t ma)
+{
+	uint16_t magnitude = (ma >= 0) ? (uint16_t)ma : (uint16_t)(-ma);
+	col = draw_u32(col, (uint32_t)magnitude, 1u, ' ');
+	col = draw_text_p_to_page(col, PSTR("mA"));
+	return col;
 }
 
 static bool flush_page(uint8_t page)
@@ -231,59 +288,50 @@ static bool flush_page(uint8_t page)
 	return twi_write_packet(OLED_I2C_ADDRESS, 0x40u, page_buffer, SSD1306_WIDTH);
 }
 
-/* -------------------------------------------------------------------------
- * SoC Lookup
- * ------------------------------------------------------------------------- */
-static uint8_t calc_soc(uint8_t channel, uint16_t voltage_mv)
+static bool flush_page_chunk(uint8_t page, uint8_t col, uint8_t len)
 {
-	const uint16_t *lut_v = (channel == 0u) ? CH1_SOC_VOLTAGE_MV : CH2_SOC_VOLTAGE_MV;
-	const uint8_t  *lut_p = (channel == 0u) ? CH1_SOC_PERCENT    : CH2_SOC_PERCENT;
-	uint8_t count         = (channel == 0u) ? CH1_SOC_LUT_COUNT   : CH2_SOC_LUT_COUNT;
+	uint8_t cmd[3];
+	cmd[0] = (uint8_t)(0xB0u | (page & 0x07u));
+	cmd[1] = (uint8_t)(0x00u | (col & 0x0Fu));
+	cmd[2] = (uint8_t)(0x10u | ((col >> 4) & 0x0Fu));
 
-	for (uint8_t i = 0u; i < count; ++i) {
-		uint16_t v_point = pgm_read_word(&lut_v[i]);
-		if (voltage_mv <= v_point) {
-			if (i == 0u) return 0u;
-			uint16_t v_prev = pgm_read_word(&lut_v[i - 1]);
-			uint8_t  p_prev = pgm_read_byte(&lut_p[i - 1]);
-			uint8_t  p_curr = pgm_read_byte(&lut_p[i]);
-			if (v_point == v_prev) return p_curr;
-			return (uint8_t)(p_prev + ((uint32_t)(voltage_mv - v_prev) * (p_curr - p_prev)) / (v_point - v_prev));
-		}
+	if (!twi_write_packet(OLED_I2C_ADDRESS, 0x00u, cmd, 3u)) {
+		return false;
 	}
-	return 100u;
+	return twi_write_packet(OLED_I2C_ADDRESS, 0x40u, &page_buffer[col], len);
 }
 
 static uint8_t soc_to_segments(uint8_t soc)
 {
-	if (soc >= 85u) return 5u;
-	if (soc >= 65u) return 4u;
-	if (soc >= 45u) return 3u;
-	if (soc >= 25u) return 2u;
-	if (soc >= 5u)  return 1u;
-	return 0u;
+	uint8_t seg = (uint8_t)((uint16_t)soc * 5u / 100u);
+	if (seg > 4u) seg = 4u;
+	return seg;
 }
 
-static void format_timer_str(char *buf, uint8_t bufsize, uint32_t ms)
+static uint8_t format_timer_str(char *buf, uint32_t ms)
 {
-	uint32_t total_s = ms / 1000u;
-	uint32_t hours   = total_s / 3600u;
-	uint32_t mins    = (total_s % 3600u) / 60u;
-	uint32_t secs    = total_s % 60u;
+	uint32_t total_s = ms / 1000UL;
+	uint32_t hours   = total_s / 3600UL;
+	uint32_t mins    = (total_s % 3600UL) / 60UL;
+	uint32_t secs    = total_s % 60UL;
+	uint8_t pos = 0u;
 
 	if (hours > 0u) {
-		snprintf(buf, bufsize, "%lu:%02lu:%02lu", (unsigned long)hours, (unsigned long)mins, (unsigned long)secs);
-	} else {
-		snprintf(buf, bufsize, "%02lu:%02lu", (unsigned long)mins, (unsigned long)secs);
+		pos += fmt_u32(&buf[pos], hours, 1u, '0');
+		buf[pos++] = ':';
 	}
+	pos += fmt_u32(&buf[pos], mins, 2u, '0');
+	buf[pos++] = ':';
+	pos += fmt_u32(&buf[pos], secs, 2u, '0');
+	return pos;
 }
 
 static void set_screen(ui_screen_t next)
 {
 	if (current_screen != next) {
 		current_screen = next;
+		s_flush_active = false;
 		Encoder_ResetAccumulator();
-		Buzzer_PlayMenuBeep();
 	}
 }
 
@@ -325,7 +373,7 @@ static void render_battery_icon_page(uint8_t channel, uint8_t page, uint8_t col_
 				if (seg_num == 1u && g_trickle_blink) {
 					fill_bar = true;
 				}
-			} else if (chg == CHG_STATE_CC || chg == CHG_STATE_CV) {
+			} else if (chg == CHG_STATE_CC || chg == CHG_STATE_CV || chg == CHG_STATE_LIMITED) {
 				if (seg_num <= seg_count) {
 					fill_bar = true;
 				} else {
@@ -357,8 +405,38 @@ static void render_battery_icon_page(uint8_t channel, uint8_t page, uint8_t col_
 /* -------------------------------------------------------------------------
  * MENU 1: Split Screen Dashboard Rendering
  * ------------------------------------------------------------------------- */
-static bool render_dashboard_screen(const bool sample_valid[INA233_CHANNEL_COUNT],
-	const ina233_raw_sample_t samples[INA233_CHANNEL_COUNT])
+static uint16_t dashboard_voltage_mv(uint8_t channel, bool discharge_mode,
+	bool sample_valid, uint16_t sample_mv)
+{
+	if (!discharge_mode) {
+		s_dash_voltage_sum[channel] = 0u;
+		s_dash_voltage_count[channel] = 0u;
+		s_dash_voltage_next[channel] = 0u;
+		return sample_valid ? sample_mv : 0u;
+	}
+
+	if (sample_valid) {
+		uint8_t next = s_dash_voltage_next[channel];
+		if (s_dash_voltage_count[channel] == DASH_VOLTAGE_AVG_SAMPLES) {
+			s_dash_voltage_sum[channel] -= s_dash_voltage_history[channel][next];
+		} else {
+			s_dash_voltage_count[channel]++;
+		}
+		s_dash_voltage_history[channel][next] = sample_mv;
+		s_dash_voltage_sum[channel] += sample_mv;
+		s_dash_voltage_next[channel] = (uint8_t)((next + 1u) % DASH_VOLTAGE_AVG_SAMPLES);
+	}
+
+	if (s_dash_voltage_count[channel] == 0u) {
+		return sample_valid ? sample_mv : 0u;
+	}
+	return (uint16_t)((s_dash_voltage_sum[channel]
+		+ (s_dash_voltage_count[channel] / 2u)) / s_dash_voltage_count[channel]);
+}
+
+static void prepare_dashboard_snapshot(const bool sample_valid[INA233_CHANNEL_COUNT],
+	const ina233_raw_sample_t samples[INA233_CHANNEL_COUNT],
+	const int16_t average_current_ma[INA233_CHANNEL_COUNT])
 {
 	uint32_t now = sys_millis();
 
@@ -376,13 +454,6 @@ static bool render_dashboard_screen(const bool sample_valid[INA233_CHANNEL_COUNT
 		g_dsg_blink = !g_dsg_blink;
 	}
 
-	/* Channel state evaluations */
-	bool is_disc[2];
-	uint16_t v_mv[2];
-	uint8_t soc[2];
-	uint8_t segs[2];
-	const char *badge[2];
-
 	for (uint8_t ch = 0u; ch < 2u; ++ch) {
 		charging_state_t cs = charging_get_state(ch);
 		discharging_state_t ds = discharging_get_state(ch);
@@ -390,247 +461,306 @@ static bool render_dashboard_screen(const bool sample_valid[INA233_CHANNEL_COUNT
 		capacity_state_t ks = capacity_get_state(ch);
 
 		bool active_power = charging_is_active(ch) || discharging_is_active(ch);
-		uint16_t mv = 0u;
-		if (sample_valid[ch]) {
-			mv = (uint16_t)(samples[ch].bus_voltage_v * 1000.0f);
-		}
-		v_mv[ch] = mv;
+		bool discharge_mode = discharging_is_active(ch)
+			|| ss == STG_STATE_SUB_DISCHARGE
+			|| ks == CAP_STATE_STAGE1_DISCHARGE;
+		uint16_t mv = dashboard_voltage_mv(ch, discharge_mode, sample_valid[ch],
+			samples[ch].bus_voltage_mv);
+		s_dash_v_mv[ch] = mv;
+		s_dash_i_ma[ch] = sample_valid[ch] ? average_current_ma[ch] : 0;
 
-		/* Disconnected: FETs OFF and V_bat < 1.00V */
-		if (!active_power && mv < BATT_PRESENCE_THRESHOLD_MV) {
-			is_disc[ch] = true;
-			soc[ch] = 0u;
-			segs[ch] = 0u;
-			badge[ch] = "DISC";
-			g_cycle_running[ch] = false;
-			g_cycle_locked_time[ch] = 0u;
+		/* Keep fault presentation distinct from a disconnected battery. */
+		if (g_channels[ch].top_state == STATE_FAULT) {
+			s_dash_is_disc[ch] = false;
+			s_dash_soc[ch] = soc_display[ch];
+			s_dash_segs[ch] = soc_to_segments(s_dash_soc[ch]);
+			switch (g_channels[ch].fault_code) {
+			case FAULT_OVP: s_dash_badge[ch] = PSTR("OVP "); break;
+			case FAULT_OCP: s_dash_badge[ch] = PSTR("OCP "); break;
+			case FAULT_UVP: s_dash_badge[ch] = PSTR("UVP "); break;
+			case FAULT_OPEN: s_dash_badge[ch] = PSTR("OPEN"); break;
+			case FAULT_I2C: s_dash_badge[ch] = PSTR("I2C "); break;
+			case FAULT_TIMEOUT: s_dash_badge[ch] = PSTR("TIME"); break;
+			default: s_dash_badge[ch] = PSTR("FLT "); break;
+			}
+		} else if (!active_power && (g_channels[ch].top_state == STATE_DISCONNECTED || mv < BATT_PRESENCE_THRESHOLD_MV)) {
+			s_dash_is_disc[ch] = true;
+			s_dash_soc[ch] = 0u;
+			s_dash_segs[ch] = 0u;
+			s_dash_badge[ch] = (g_channels[ch].fault_code == FAULT_OPEN)
+				? PSTR("OPEN") : PSTR("DISC");
 		} else {
-			is_disc[ch] = false;
-			soc[ch] = calc_soc(ch, mv);
-			segs[ch] = soc_to_segments(soc[ch]);
+			s_dash_is_disc[ch] = false;
+			s_dash_soc[ch] = soc_display[ch];
+			s_dash_segs[ch] = soc_to_segments(s_dash_soc[ch]);
 
-			bool done = charging_is_done(ch) || discharging_is_done(ch)
-				|| storage_is_done(ch) || capacity_is_done(ch);
-
-			if (done) {
-				badge[ch] = "DONE";
-				if (g_cycle_running[ch]) {
-					g_cycle_running[ch] = false;
-					g_cycle_locked_time[ch] = now - g_cycle_start_millis[ch];
-				}
+			if (g_channels[ch].top_state == STATE_DONE) {
+				s_dash_badge[ch] = PSTR("DONE");
 			} else if (ks == CAP_STATE_STAGE1_DISCHARGE || ks == CAP_STATE_STAGE2_CHARGE) {
-				badge[ch] = "CAP";
+				s_dash_badge[ch] = PSTR("CAP ");
 			} else if (ss == STG_STATE_SUB_CHARGE || ss == STG_STATE_SUB_DISCHARGE || ss == STG_STATE_ASSESS) {
-				badge[ch] = "STR";
+				s_dash_badge[ch] = PSTR("STR ");
 			} else if (cs == CHG_STATE_TRICKLE) {
-				badge[ch] = "TRK";
+				s_dash_badge[ch] = PSTR("TRK ");
+			} else if (cs == CHG_STATE_LIMITED) {
+				s_dash_badge[ch] = PSTR("LIM ");
 			} else if (cs == CHG_STATE_CC || cs == CHG_STATE_CV) {
-				badge[ch] = "CHG";
-			} else if (ds == DSG_STATE_ACTIVE) {
-				badge[ch] = "DSG";
+				s_dash_badge[ch] = PSTR("CHG ");
+			} else if (ds == DSG_STATE_ACTIVE || ds == DSG_STATE_REST_CHECK) {
+				s_dash_badge[ch] = PSTR("DSG ");
 			} else {
-				badge[ch] = "IDLE";
+				s_dash_badge[ch] = PSTR("IDLE");
 			}
 		}
 	}
+}
 
-	/* Render Page-by-Page across all 8 pages */
-	for (uint8_t page = 0u; page < SSD1306_PAGE_COUNT; ++page) {
-		memset(page_buffer, 0x00, SSD1306_WIDTH);
+static void render_dashboard_page(uint8_t page)
+{
+	memset(page_buffer, 0x00, SSD1306_WIDTH);
 
-		/* Vertical dividing line between CH1 (cols 0..62) and CH2 (cols 64..127) */
-		page_buffer[63] = 0xFFu;
+	/* Vertical dividing line between CH1 (cols 0..62) and CH2 (cols 64..127) */
+	page_buffer[63] = 0xFFu;
 
-		if (page == 0u) {
-			/* Page 0: Headers and Mode Badges */
-			char h1[16];
-			char h2[16];
-			snprintf(h1, sizeof(h1), "CH1 %-4s", badge[0]);
-			snprintf(h2, sizeof(h2), "CH2 %-4s", badge[1]);
-			draw_text_to_page(2u, h1);
-			draw_text_to_page(66u, h2);
-		} else if (page >= 1u && page <= 5u) {
-			/* Pages 1..5: Animated Battery Icons (20x40 px) + Live Telemetry */
-			render_battery_icon_page(0u, page, 4u, is_disc[0],
-				charging_get_state(0), discharging_get_state(0), segs[0]);
-			render_battery_icon_page(1u, page, 68u, is_disc[1],
-				charging_get_state(1), discharging_get_state(1), segs[1]);
+	if (page == 0u) {
+		/* Page 0: Headers and Mode Badges */
+		uint8_t c1 = draw_text_p_to_page(2u, PSTR("CH1 "));
+		draw_text_p_to_page(c1, s_dash_badge[0]);
+		uint8_t c2 = draw_text_p_to_page(66u, PSTR("CH2 "));
+		draw_text_p_to_page(c2, s_dash_badge[1]);
+	} else if (page >= 1u && page <= 5u) {
+		/* Pages 1..5: Animated Battery Icons (20x40 px) + Live Telemetry */
+		render_battery_icon_page(0u, page, 4u, s_dash_is_disc[0],
+			charging_get_state(0), discharging_get_state(0), s_dash_segs[0]);
+		render_battery_icon_page(1u, page, 68u, s_dash_is_disc[1],
+			charging_get_state(1), discharging_get_state(1), s_dash_segs[1]);
 
-			/* Live Voltage and SoC text beside icons */
-			if (page == 2u) {
-				char txt1[10], txt2[10];
-				if (!is_disc[0]) snprintf(txt1, sizeof(txt1), "%u.%02uV", v_mv[0]/1000u, (v_mv[0]%1000u)/10u);
-				else snprintf(txt1, sizeof(txt1), "--.--V");
-				if (!is_disc[1]) snprintf(txt2, sizeof(txt2), "%u.%02uV", v_mv[1]/1000u, (v_mv[1]%1000u)/10u);
-				else snprintf(txt2, sizeof(txt2), "--.--V");
-				draw_text_to_page(26u, txt1);
-				draw_text_to_page(90u, txt2);
-			} else if (page == 4u) {
-				char txt1[10], txt2[10];
-				if (!is_disc[0]) snprintf(txt1, sizeof(txt1), "%3u%%", soc[0]);
-				else snprintf(txt1, sizeof(txt1), "NO BAT");
-				if (!is_disc[1]) snprintf(txt2, sizeof(txt2), "%3u%%", soc[1]);
-				else snprintf(txt2, sizeof(txt2), "NO BAT");
-				draw_text_to_page(26u, txt1);
-				draw_text_to_page(90u, txt2);
+		/* Live Voltage/current and SoC text beside icons */
+		if (page == 2u) {
+			charging_state_t cs0 = charging_get_state(0u);
+			charging_state_t cs1 = charging_get_state(1u);
+			capacity_state_t ks0 = capacity_get_state(0u);
+			capacity_state_t ks1 = capacity_get_state(1u);
+			bool charging0 = cs0 == CHG_STATE_TRICKLE || cs0 == CHG_STATE_CC
+				|| cs0 == CHG_STATE_CV || cs0 == CHG_STATE_LIMITED
+				|| ks0 == CAP_STATE_STAGE2_CHARGE;
+			bool charging1 = cs1 == CHG_STATE_TRICKLE || cs1 == CHG_STATE_CC
+				|| cs1 == CHG_STATE_CV || cs1 == CHG_STATE_LIMITED
+				|| ks1 == CAP_STATE_STAGE2_CHARGE;
+
+			if (!s_dash_is_disc[0]) {
+				if (charging0) draw_ma(26u, s_dash_i_ma[0]);
+				else draw_mv_as_v(26u, s_dash_v_mv[0]);
+			} else {
+				draw_text_p_to_page(26u, PSTR("--.--V"));
 			}
-		} else if (page == 6u || page == 7u) {
-			/* Pages 6..7: Cycle Timers shifted three pixels below page 6's start */
-			char t1[12], t2[12];
-			uint32_t ms1 = g_cycle_running[0] ? (now - g_cycle_start_millis[0]) : g_cycle_locked_time[0];
-			uint32_t ms2 = g_cycle_running[1] ? (now - g_cycle_start_millis[1]) : g_cycle_locked_time[1];
-			format_timer_str(t1, sizeof(t1), ms1);
-			format_timer_str(t2, sizeof(t2), ms2);
-			uint8_t t1_width = (uint8_t)(strlen(t1) * 6u);
-			uint8_t t2_width = (uint8_t)(strlen(t2) * 6u);
-			uint8_t t1_col = (uint8_t)((64u - t1_width) / 2u);
-			uint8_t t2_col = (uint8_t)(64u + (64u - t2_width) / 2u);
-			bool overflow = page == 7u;
-			draw_text_to_page_part(t1_col, t1, 3u, overflow);
-			draw_text_to_page_part(t2_col, t2, 3u, overflow);
+			if (!s_dash_is_disc[1]) {
+				if (charging1) draw_ma(90u, s_dash_i_ma[1]);
+				else draw_mv_as_v(90u, s_dash_v_mv[1]);
+			} else {
+				draw_text_p_to_page(90u, PSTR("--.--V"));
+			}
+		} else if (page == 4u) {
+			if (!s_dash_is_disc[0]) {
+				uint8_t c = draw_u32(26u, s_dash_soc[0], 3u, ' ');
+				draw_char_part(c, '%', 0u, false);
+			} else {
+				draw_text_p_to_page(26u, PSTR("NO BAT"));
+			}
+			if (!s_dash_is_disc[1]) {
+				uint8_t c = draw_u32(90u, s_dash_soc[1], 3u, ' ');
+				draw_char_part(c, '%', 0u, false);
+			} else {
+				draw_text_p_to_page(90u, PSTR("NO BAT"));
+			}
 		}
+	} else if (page == 6u || page == 7u) {
+#ifdef CHG_DIAG_DISPLAY
+		for (uint8_t ch = 0u; ch < 2u; ++ch) {
+			char line[12];
+			uint8_t pos = 0u;
+			uint8_t col = (ch == 0u) ? 1u : 65u;
 
-		if (!flush_page(page)) {
-			return false;
+			if (page == 6u) {
+				line[pos++] = 'S';
+				pos = (uint8_t)(pos + fmt_u32(&line[pos], selected_current_limit[ch], 4u, ' '));
+				line[pos++] = 'R';
+				pos = (uint8_t)(pos + fmt_u32(&line[pos], charging_get_i_ref(ch), 4u, ' '));
+			} else {
+				pos = (uint8_t)(pos + fmt_u32(&line[pos], g_channels[ch].v_bat_mv, 4u, '0'));
+				line[pos++] = 'P';
+				pos = (uint8_t)(pos + fmt_u32(&line[pos], charging_get_pwm(ch), 3u, ' '));
+				switch (charging_get_state(ch)) {
+				case CHG_STATE_CC:      line[pos++] = 'C'; line[pos++] = 'C'; break;
+				case CHG_STATE_CV:      line[pos++] = 'C'; line[pos++] = 'V'; break;
+				case CHG_STATE_LIMITED: line[pos++] = 'L'; line[pos++] = 'M'; break;
+				case CHG_STATE_TRICKLE: line[pos++] = 'T'; line[pos++] = 'R'; break;
+				case CHG_STATE_DONE:    line[pos++] = 'D'; line[pos++] = 'N'; break;
+				case CHG_STATE_FAULT:   line[pos++] = 'F'; line[pos++] = 'L'; break;
+				default:                line[pos++] = 'I'; line[pos++] = 'D'; break;
+				}
+			}
+			line[pos] = '\0';
+			draw_text_part(col, line, 0u, false);
 		}
+#else
+		/* Pages 6..7: Cycle Timers shifted three pixels below page 6's start */
+		char t1[12], t2[12];
+		uint8_t t1_len = format_timer_str(t1, Channel_GetCycleElapsedMs(0u));
+		uint8_t t2_len = format_timer_str(t2, Channel_GetCycleElapsedMs(1u));
+		uint8_t t1_col = (uint8_t)((64u - (uint8_t)(t1_len * 6u)) / 2u);
+		uint8_t t2_col = (uint8_t)(64u + (64u - (uint8_t)(t2_len * 6u)) / 2u);
+		bool overflow = (page == 7u);
+		draw_text_part(t1_col, t1, 3u, overflow);
+		draw_text_part(t2_col, t2, 3u, overflow);
+#endif
 	}
-
-	return true;
 }
 
 /* -------------------------------------------------------------------------
  * Menu Screens Rendering
  * ------------------------------------------------------------------------- */
-static bool render_menu_screen(void)
+static void render_menu_page(ui_screen_t scr, uint8_t page)
 {
-	char line[22];
-	uint8_t page_offset = (current_screen == UI_SCREEN_CAPACITY_RESULT) ? 0u : 1u;
-
-	for (uint8_t page = 0u; page < SSD1306_PAGE_COUNT; ++page) {
-		uint8_t content_page = page;
-		if (page_offset != 0u) {
-			content_page = (page == 0u) ? UINT8_MAX : (uint8_t)(page - page_offset);
-		}
-		memset(page_buffer, 0x00, SSD1306_WIDTH);
-
-		switch (current_screen) {
-		case UI_SCREEN_CHANNEL:
-			if (content_page == 0u) draw_text_to_page(16u, "[SELECT CHANNEL]");
-			else if (content_page == 2u) draw_text_to_page(8u, (selected_channel == 0u) ? "> [CH1] Li-Ion" : "  [CH1] Li-Ion");
-			else if (content_page == 4u) draw_text_to_page(8u, (selected_channel == 1u) ? "> [CH2] LiFePO4" : "  [CH2] LiFePO4");
-			break;
-
-		case UI_SCREEN_FUNCTION:
-			if (content_page == 0u) {
-				snprintf(line, sizeof(line), "CH%u FUNCTION MENU", selected_channel + 1u);
-				draw_text_to_page(4u, line);
-			} else if (content_page >= 1u && content_page <= 5u) {
-				static const char f0[] PROGMEM = "[Charge]";
-				static const char f1[] PROGMEM = "[Discharge]";
-				static const char f2[] PROGMEM = "[Storage]";
-				static const char f3[] PROGMEM = "[Capacity Test]";
-				static const char f4[] PROGMEM = "[Stop / Idle]";
-				static const char *const f_names[] PROGMEM = { f0, f1, f2, f3, f4 };
-				uint8_t f_idx = content_page - 1u;
-				draw_text_to_page(6u, (g_function_index == f_idx) ? "> " : "  ");
-				draw_text_p_to_page(18u, (PGM_P)pgm_read_word(&f_names[f_idx]));
-			}
-			break;
-
-		case UI_SCREEN_SUB_CHARGE:
-			if (content_page == 0u) {
-				snprintf(line, sizeof(line), "CH%u CHARGE CURRENT", selected_channel + 1u);
-				draw_text_to_page(4u, line);
-			} else if (content_page == 2u) {
-				snprintf(line, sizeof(line), "CURRENT: %u mA", selected_current_limit[selected_channel]);
-				draw_text_to_page(10u, line);
-			} else if (content_page == 6u) {
-				draw_text_to_page(8u, "(100 .. 1200 mA)");
-			}
-			break;
-
-		case UI_SCREEN_SUB_DISCHARGE:
-			if (content_page == 0u) {
-				snprintf(line, sizeof(line), "CH%u DSG CUTOFF", selected_channel + 1u);
-				draw_text_to_page(10u, line);
-			} else if (content_page == 2u) {
-				uint16_t cut = discharging_get_cutoff_menu_item(selected_channel, selected_cutoff_index[selected_channel]);
-				if (selected_cutoff_index[selected_channel] == 0u) {
-					snprintf(line, sizeof(line), "TARGET: MAX (%u.%02uV)", cut/1000u, (cut%1000u)/10u);
-				} else {
-					snprintf(line, sizeof(line), "TARGET: %u.%02u V", cut/1000u, (cut%1000u)/10u);
-				}
-				draw_text_to_page(6u, line);
-			}
-			break;
-
-		case UI_SCREEN_SUB_STORAGE:
-			if (content_page == 0u) {
-				snprintf(line, sizeof(line), "CH%u STORAGE MODE", selected_channel + 1u);
-				draw_text_to_page(10u, line);
-			} else if (content_page == 2u) {
-				uint16_t v_tgt = (selected_channel == 0u) ? CH1_STORAGE_MV : CH2_STORAGE_MV;
-				snprintf(line, sizeof(line), "TARGET: %u.%02u V", v_tgt/1000u, (v_tgt%1000u)/10u);
-				draw_text_to_page(12u, line);
-			} else if (content_page == 4u) {
-				snprintf(line, sizeof(line), "CHG LIMIT: %u mA", selected_current_limit[selected_channel]);
-				draw_text_to_page(8u, line);
-			}
-			break;
-
-		case UI_SCREEN_SUB_CAPACITY:
-			if (content_page == 0u) {
-				snprintf(line, sizeof(line), "CH%u CAPACITY TEST", selected_channel + 1u);
-				draw_text_to_page(4u, line);
-			} else if (content_page == 2u) {
-				draw_text_to_page(8u, "STAGE 1: PRE-DSG");
-			} else if (content_page == 3u) {
-				snprintf(line, sizeof(line), "STAGE 2: CHG %u mA", selected_current_limit[selected_channel]);
-				draw_text_to_page(8u, line);
-			}
-			break;
-
-		case UI_SCREEN_CAPACITY_RESULT:
-			if (content_page == 0u) {
-				snprintf(line, sizeof(line), "CH%u CAPACITY RESULT", selected_channel + 1u);
-				draw_text_to_page(4u, line);
-			} else if (content_page == 2u) {
-				capacity_state_t cs = capacity_get_state(selected_channel);
-				const char *st_str = "COMPLETE";
-				if (cs == CAP_STATE_STAGE1_DISCHARGE) st_str = "STAGE 1 DSG";
-				else if (cs == CAP_STATE_STAGE2_CHARGE) st_str = "STAGE 2 CHG";
-				snprintf(line, sizeof(line), "STAGE: %s", st_str);
-				draw_text_to_page(6u, line);
-			} else if (content_page == 3u) {
-				char tbuf[12];
-				format_timer_str(tbuf, sizeof(tbuf), capacity_get_stage2_elapsed_ms(selected_channel));
-				snprintf(line, sizeof(line), "TIME:  %s", tbuf);
-				draw_text_to_page(6u, line);
-			} else if (content_page == 4u) {
-				float wh = capacity_measured_energy_wh(selected_channel);
-				uint16_t wh_int = (uint16_t)wh;
-				uint16_t wh_dec = (uint16_t)((wh - (float)wh_int) * 100.0f);
-				snprintf(line, sizeof(line), "ENERGY: %u.%02u Wh", wh_int, wh_dec);
-				draw_text_to_page(6u, line);
-			} else if (content_page == 5u) {
-				uint32_t mah = capacity_measured_mah(selected_channel);
-				snprintf(line, sizeof(line), "CAP:    %lu mAh", (unsigned long)mah);
-				draw_text_to_page(6u, line);
-			} else if (content_page == 7u) {
-				draw_text_to_page(36u, "[ PRESS OK ]");
-			}
-			break;
-
-		default:
-			break;
-		}
-
-		if (!flush_page(page)) {
-			return false;
-		}
+	uint8_t page_offset = (scr == UI_SCREEN_CAPACITY_RESULT) ? 0u : 1u;
+	uint8_t content_page = page;
+	if (page_offset != 0u) {
+		content_page = (page == 0u) ? UINT8_MAX : (uint8_t)(page - page_offset);
 	}
+	memset(page_buffer, 0x00, SSD1306_WIDTH);
 
-	return true;
+	switch (scr) {
+	case UI_SCREEN_CHANNEL:
+		if (content_page == 0u) {
+			draw_text_p_to_page(16u, PSTR("[SELECT CHANNEL]"));
+		} else if (content_page == 2u) {
+			draw_text_p_to_page(8u, (selected_channel == 0u)
+				? PSTR("> [CH1] LI-ION") : PSTR("  [CH1] LI-ION"));
+		} else if (content_page == 4u) {
+			draw_text_p_to_page(8u, (selected_channel == 1u)
+				? PSTR("> [CH2] LIFEPO4") : PSTR("  [CH2] LIFEPO4"));
+		}
+		break;
+
+	case UI_SCREEN_FUNCTION:
+		if (content_page == 0u) {
+			uint8_t c = draw_text_p_to_page(4u, PSTR("CH"));
+			c = draw_u32(c, (uint32_t)(selected_channel + 1u), 1u, '0');
+			draw_text_p_to_page(c, PSTR(" FUNCTION MENU"));
+		} else if (content_page >= 1u && content_page <= 5u) {
+			static const char f0[] PROGMEM = "[Charge]";
+			static const char f1[] PROGMEM = "[Discharge]";
+			static const char f2[] PROGMEM = "[Storage]";
+			static const char f3[] PROGMEM = "[Capacity Test]";
+			static const char f4[] PROGMEM = "[Stop / Idle]";
+			static const char *const f_names[] PROGMEM = { f0, f1, f2, f3, f4 };
+			uint8_t f_idx = content_page - 1u;
+			draw_text_p_to_page(6u, (g_function_index == f_idx) ? PSTR("> ") : PSTR("  "));
+			draw_text_p_to_page(18u, (PGM_P)pgm_read_word(&f_names[f_idx]));
+		}
+		break;
+
+	case UI_SCREEN_SUB_CHARGE:
+		if (content_page == 0u) {
+			uint8_t c = draw_text_p_to_page(4u, PSTR("CH"));
+			c = draw_u32(c, (uint32_t)(selected_channel + 1u), 1u, '0');
+			draw_text_p_to_page(c, PSTR(" CHARGE CURRENT"));
+		} else if (content_page == 2u) {
+			uint8_t c = draw_text_p_to_page(10u, PSTR("CURRENT: "));
+			c = draw_u32(c, selected_current_limit[selected_channel], 1u, '0');
+			draw_text_p_to_page(c, PSTR(" mA"));
+		} else if (content_page == 6u) {
+			draw_text_p_to_page(8u, PSTR("(100 .. 1200 mA)"));
+		}
+		break;
+
+	case UI_SCREEN_SUB_DISCHARGE:
+		if (content_page == 0u) {
+			uint8_t c = draw_text_p_to_page(10u, PSTR("CH"));
+			c = draw_u32(c, (uint32_t)(selected_channel + 1u), 1u, '0');
+			draw_text_p_to_page(c, PSTR(" DSG CUTOFF"));
+		} else if (content_page == 2u) {
+			uint16_t cut = discharging_get_cutoff_menu_item(selected_channel,
+				selected_cutoff_index[selected_channel]);
+			uint8_t c = draw_text_p_to_page(6u, PSTR("TARGET: "));
+			if (selected_cutoff_index[selected_channel] == 0u) {
+				c = draw_text_p_to_page(c, PSTR("MAX ("));
+				c = draw_mv_as_v(c, cut);
+				draw_char_part(c, ')', 0u, false);
+			} else {
+				draw_mv_as_v(c, cut);
+			}
+		}
+		break;
+
+	case UI_SCREEN_SUB_STORAGE:
+		if (content_page == 0u) {
+			uint8_t c = draw_text_p_to_page(10u, PSTR("CH"));
+			c = draw_u32(c, (uint32_t)(selected_channel + 1u), 1u, '0');
+			draw_text_p_to_page(c, PSTR(" STORAGE MODE"));
+		} else if (content_page == 2u) {
+			batt_chemistry_t chem;
+			Channel_GetChemistry(selected_channel, &chem);
+			uint8_t c = draw_text_p_to_page(12u, PSTR("TARGET: "));
+			draw_mv_as_v(c, chem.v_storage_mv);
+		} else if (content_page == 4u) {
+			uint8_t c = draw_text_p_to_page(8u, PSTR("CHG LIMIT: "));
+			c = draw_u32(c, selected_current_limit[selected_channel], 1u, '0');
+			draw_text_p_to_page(c, PSTR(" mA"));
+		}
+		break;
+
+	case UI_SCREEN_SUB_CAPACITY:
+		if (content_page == 0u) {
+			uint8_t c = draw_text_p_to_page(4u, PSTR("CH"));
+			c = draw_u32(c, (uint32_t)(selected_channel + 1u), 1u, '0');
+			draw_text_p_to_page(c, PSTR(" CAPACITY TEST"));
+		} else if (content_page == 2u) {
+			draw_text_p_to_page(8u, PSTR("STAGE 1: PRE-DSG"));
+		} else if (content_page == 3u) {
+			uint8_t c = draw_text_p_to_page(8u, PSTR("STAGE 2: CHG "));
+			c = draw_u32(c, selected_current_limit[selected_channel], 1u, '0');
+			draw_text_p_to_page(c, PSTR(" mA"));
+		}
+		break;
+
+	case UI_SCREEN_CAPACITY_RESULT:
+		if (content_page == 0u) {
+			uint8_t c = draw_text_p_to_page(4u, PSTR("CH"));
+			c = draw_u32(c, (uint32_t)(selected_channel + 1u), 1u, '0');
+			draw_text_p_to_page(c, PSTR(" CAPACITY RESULT"));
+		} else if (content_page == 2u) {
+			capacity_state_t cs = capacity_get_state(selected_channel);
+			PGM_P st_str = PSTR("COMPLETE");
+			if (cs == CAP_STATE_STAGE1_DISCHARGE) st_str = PSTR("STAGE 1 DSG");
+			else if (cs == CAP_STATE_STAGE2_CHARGE) st_str = PSTR("STAGE 2 CHG");
+			uint8_t c = draw_text_p_to_page(6u, PSTR("STAGE: "));
+			draw_text_p_to_page(c, st_str);
+		} else if (content_page == 3u) {
+			char tbuf[12];
+			format_timer_str(tbuf, capacity_get_stage2_elapsed_ms(selected_channel));
+			uint8_t c = draw_text_p_to_page(6u, PSTR("TIME:  "));
+			draw_text_part(c, tbuf, 0u, false);
+		} else if (content_page == 4u) {
+			uint32_t mwh = capacity_measured_energy_mwh(selected_channel);
+			uint8_t c = draw_text_p_to_page(6u, PSTR("ENERGY: "));
+			c = draw_u32(c, mwh / 1000UL, 1u, '0');
+			c = draw_char_part(c, '.', 0u, false);
+			c = draw_u32(c, (mwh % 1000UL) / 10UL, 2u, '0');
+			draw_text_p_to_page(c, PSTR(" Wh"));
+		} else if (content_page == 5u) {
+			uint32_t mah = capacity_measured_mah(selected_channel);
+			uint8_t c = draw_text_p_to_page(6u, PSTR("CAP:    "));
+			c = draw_u32(c, mah, 1u, '0');
+			draw_text_p_to_page(c, PSTR(" mAh"));
+		} else if (content_page == 7u) {
+			draw_text_p_to_page(36u, PSTR("[ PRESS OK ]"));
+		}
+		break;
+
+	default:
+		break;
+	}
 }
 
 /* -------------------------------------------------------------------------
@@ -668,12 +798,7 @@ bool oled_screen_init(void)
 		0xAFu        /* Display ON */
 	};
 
-	uint8_t buf[sizeof(init_cmds)];
-	for (uint8_t i = 0u; i < sizeof(init_cmds); ++i) {
-		buf[i] = pgm_read_byte(&init_cmds[i]);
-	}
-
-	if (!twi_write_packet(OLED_I2C_ADDRESS, 0x00u, buf, sizeof(init_cmds))) {
+	if (!twi_write_packet_p(OLED_I2C_ADDRESS, 0x00u, (PGM_P)init_cmds, sizeof(init_cmds))) {
 		display_ready = false;
 		return false;
 	}
@@ -690,19 +815,59 @@ bool oled_screen_init(void)
 	return display_ready;
 }
 
+bool oled_screen_task(void)
+{
+	if (!display_ready || !s_flush_active) {
+		return false;
+	}
+
+	if (s_flush_col == 0u) {
+		if (s_flush_screen == UI_SCREEN_MAIN) {
+			render_dashboard_page(s_flush_page);
+		} else {
+			render_menu_page(s_flush_screen, s_flush_page);
+		}
+	}
+
+	if (!flush_page_chunk(s_flush_page, s_flush_col, OLED_CHUNK_BYTES)) {
+		s_flush_active = false;
+		return false;
+	}
+
+	s_flush_col = (uint8_t)(s_flush_col + OLED_CHUNK_BYTES);
+	if (s_flush_col >= SSD1306_WIDTH) {
+		s_flush_col = 0u;
+		s_flush_page++;
+		if (s_flush_page >= SSD1306_PAGE_COUNT) {
+			s_flush_active = false;
+			return false;
+		}
+	}
+	return true;
+}
+
 bool oled_screen_render(const bool sample_valid[INA233_CHANNEL_COUNT],
-	const ina233_raw_sample_t samples[INA233_CHANNEL_COUNT], bool alert_active)
+	const ina233_raw_sample_t samples[INA233_CHANNEL_COUNT],
+	const int16_t average_current_ma[INA233_CHANNEL_COUNT], bool alert_active)
 {
 	(void)alert_active;
 	if (!display_ready) {
 		return false;
 	}
 
-	if (current_screen == UI_SCREEN_MAIN) {
-		return render_dashboard_screen(sample_valid, samples);
-	} else {
-		return render_menu_screen();
+	if (s_flush_active) {
+		return oled_screen_task();
 	}
+
+	s_flush_screen = current_screen;
+	if (s_flush_screen == UI_SCREEN_MAIN) {
+		prepare_dashboard_snapshot(sample_valid, samples, average_current_ma);
+	}
+	s_flush_page = 0u;
+	s_flush_col = 0u;
+	s_flush_active = true;
+	(void)oled_screen_task();
+	return true;
 }
 
 /* -------------------------------------------------------------------------
@@ -716,22 +881,23 @@ void oled_screen_handle_encoder_event(encoder_event_t event)
 		return;
 	}
 
-	/* -------------------------------------------------------------
-	 * 1. ROTATION HANDLING (DUAL-SENSITIVITY)
-	 * ------------------------------------------------------------- */
-	bool is_value_screen = (current_screen == UI_SCREEN_SUB_CHARGE
-		|| current_screen == UI_SCREEN_SUB_DISCHARGE
-		|| current_screen == UI_SCREEN_SUB_STORAGE
-		|| current_screen == UI_SCREEN_SUB_CAPACITY);
-
-	int8_t step = Encoder_GetStep(is_value_screen);
+	/* P01/P02/P07 - one unified encoder action */
+	int8_t step = Encoder_GetAction();
 
 	if (step != 0) {
-		Buzzer_PlayMenuBeep();
-
 		if (current_screen == UI_SCREEN_MAIN) {
-			/* From Menu 1, rotate into Menu 2 (or Menu 4 if capacity test is active/complete) */
-			if (capacity_menu_enabled(selected_channel)) {
+			/* From Menu 1, rotate into Menu 4 if capacity screen enabled on any channel, else Menu 2 */
+			uint8_t cap_ch = selected_channel;
+			if (!capacity_menu_enabled(cap_ch)) {
+				for (uint8_t ch = 0u; ch < ACTIVE_CHANNELS; ++ch) {
+					if (capacity_menu_enabled(ch)) {
+						cap_ch = ch;
+						break;
+					}
+				}
+			}
+			if (capacity_menu_enabled(cap_ch)) {
+				selected_channel = cap_ch;
 				set_screen(UI_SCREEN_CAPACITY_RESULT);
 			} else {
 				set_screen(UI_SCREEN_CHANNEL);
@@ -751,14 +917,14 @@ void oled_screen_handle_encoder_event(encoder_event_t event)
 		} else if (current_screen == UI_SCREEN_SUB_CHARGE
 			|| current_screen == UI_SCREEN_SUB_STORAGE
 			|| current_screen == UI_SCREEN_SUB_CAPACITY) {
-			/* 1 tick per 100 mA step */
+			/* P02 - same action size for every value */
 			if (step > 0 && selected_current_limit[selected_channel] < CHG_CURRENT_MAX_MA) {
 				selected_current_limit[selected_channel] += CHG_CURRENT_STEP_MA;
 			} else if (step < 0 && selected_current_limit[selected_channel] > CHG_CURRENT_MIN_MA) {
 				selected_current_limit[selected_channel] -= CHG_CURRENT_STEP_MA;
 			}
 		} else if (current_screen == UI_SCREEN_SUB_DISCHARGE) {
-			/* 1 tick per voltage step with circular wrap-around */
+			/* P02 - retain circular wrap-around */
 			uint8_t count = discharging_get_cutoff_menu_count();
 			if (step > 0) {
 				selected_cutoff_index[selected_channel] =
@@ -768,7 +934,7 @@ void oled_screen_handle_encoder_event(encoder_event_t event)
 					(selected_cutoff_index[selected_channel] + count - 1u) % count;
 			}
 		} else if (current_screen == UI_SCREEN_CAPACITY_RESULT) {
-			/* Can cycle back to main */
+			/* Cycle back to main */
 			set_screen(UI_SCREEN_MAIN);
 		}
 	}
@@ -776,11 +942,9 @@ void oled_screen_handle_encoder_event(encoder_event_t event)
 	/* -------------------------------------------------------------
 	 * 2. PUSH-BUTTON (PRESS) HANDLING
 	 * ------------------------------------------------------------- */
-	if (event != ENCODER_EVENT_PRESS) {
+	if (event != EVENT_SINGLE_PRESS) {
 		return;
 	}
-
-	Buzzer_PlayMenuBeep();
 
 	switch (current_screen) {
 	case UI_SCREEN_MAIN:
@@ -798,15 +962,7 @@ void oled_screen_handle_encoder_event(encoder_event_t event)
 		case 2u: set_screen(UI_SCREEN_SUB_STORAGE); break;
 		case 3u: set_screen(UI_SCREEN_SUB_CAPACITY); break;
 		case 4u: /* Stop / Idle */
-			charging_stop(selected_channel);
-			discharging_stop(selected_channel);
-			storage_stop(selected_channel);
-			capacity_stop(selected_channel);
-			g_charging_active[selected_channel] = false;
-			g_discharging_active[selected_channel] = false;
-			g_storage_active[selected_channel] = false;
-			g_capacity_active[selected_channel] = false;
-			g_cycle_running[selected_channel] = false;
+			Channel_StopMode(selected_channel);
 			set_screen(UI_SCREEN_MAIN);
 			break;
 		default:
@@ -815,43 +971,32 @@ void oled_screen_handle_encoder_event(encoder_event_t event)
 		break;
 
 	case UI_SCREEN_SUB_CHARGE:
-		/* Confirm charge current and start */
-		g_charging_active[selected_channel] = true;
-		charging_start(selected_channel, selected_current_limit[selected_channel],
-			(selected_channel == 0u) ? CH1_FULL_CHARGE_MV : CH2_FULL_CHARGE_MV);
-		g_cycle_start_millis[selected_channel] = sys_millis();
-		g_cycle_running[selected_channel] = true;
+		Channel_StartMode(selected_channel, MODE_OWNER_CHARGE,
+			selected_current_limit[selected_channel], 0u);
+		Buzzer_PlayModeStart();
 		set_screen(UI_SCREEN_MAIN);
 		break;
 
 	case UI_SCREEN_SUB_DISCHARGE: {
-		/* Confirm discharge cutoff and start */
 		uint16_t cutoff = discharging_get_cutoff_menu_item(selected_channel,
 			selected_cutoff_index[selected_channel]);
-		g_discharging_active[selected_channel] = true;
-		discharging_start(selected_channel, cutoff);
-		g_cycle_start_millis[selected_channel] = sys_millis();
-		g_cycle_running[selected_channel] = true;
+		Channel_StartMode(selected_channel, MODE_OWNER_DISCHARGE, 0u, cutoff);
+		Buzzer_PlayModeStart();
 		set_screen(UI_SCREEN_MAIN);
 		break;
 	}
 
 	case UI_SCREEN_SUB_STORAGE:
-		/* Confirm storage current limit and start bi-directional conditioning */
-		g_storage_active[selected_channel] = true;
-		storage_start(selected_channel, selected_current_limit[selected_channel]);
-		g_cycle_start_millis[selected_channel] = sys_millis();
-		g_cycle_running[selected_channel] = true;
+		Channel_StartMode(selected_channel, MODE_OWNER_STORAGE,
+			selected_current_limit[selected_channel], 0u);
+		Buzzer_PlayModeStart();
 		set_screen(UI_SCREEN_MAIN);
 		break;
 
 	case UI_SCREEN_SUB_CAPACITY:
-		/* Confirm capacity test Stage 2 current, enable Menu 4, and start Stage 1 */
-		g_capacity_active[selected_channel] = true;
-		capacity_menu_enable(selected_channel);
-		capacity_start(selected_channel, selected_current_limit[selected_channel]);
-		g_cycle_start_millis[selected_channel] = sys_millis();
-		g_cycle_running[selected_channel] = true;
+		Channel_StartMode(selected_channel, MODE_OWNER_CAPACITY,
+			selected_current_limit[selected_channel], 0u);
+		Buzzer_PlayModeStart();
 		set_screen(UI_SCREEN_MAIN);
 		break;
 

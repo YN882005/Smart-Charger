@@ -1,6 +1,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdlib.h>
+#include <string.h>
 #include <avr/io.h>
 #include <avr/pgmspace.h>
 
@@ -16,8 +17,7 @@
 /* External variables from main.c / firmware */
 volatile uint32_t g_sys_millis = 0u;
 volatile uint32_t g_sys_micros = 0u;
-volatile ina233_raw_sample_t g_ina233_samples[INA233_CHANNEL_COUNT];
-volatile bool g_ina233_sample_valid[INA233_CHANNEL_COUNT];
+ChannelState_t g_channels[ACTIVE_CHANNELS];
 
 uint32_t sys_millis(void) { return g_sys_millis; }
 uint32_t sys_micros(void) { return g_sys_micros; }
@@ -42,6 +42,64 @@ const uint16_t CH2_SOC_VOLTAGE_MV[CH2_SOC_LUT_COUNT] PROGMEM = {
 const uint8_t CH2_SOC_PERCENT[CH2_SOC_LUT_COUNT] PROGMEM = {
 	0u, 10u, 20u, 50u, 80u, 95u, 100u
 };
+
+void Channel_GetDesc(uint8_t channel, ChannelDesc_t *out)
+{
+	memset(out, 0, sizeof(*out));
+	if (channel == 0u) {
+		out->chg_port = &PORTB;
+		out->chg_mask = _BV(CHARGE1_BIT);
+		out->tccr_a = &TCCR1A;
+		out->com_mask = _BV(COM1A1) | _BV(COM1A0);
+		out->dsg_port = &PORTB;
+		out->dsg_mask = _BV(DISCHARGE1_BIT);
+	} else {
+		out->chg_port = &PORTB;
+		out->chg_mask = _BV(CHARGE2_BIT);
+		out->tccr_a = &TCCR1A;
+		out->com_mask = _BV(COM1B1) | _BV(COM1B0);
+		out->dsg_port = &PORTB;
+		out->dsg_mask = _BV(DISCHARGE2_BIT);
+	}
+}
+
+void Channel_GetChemistry(uint8_t channel, batt_chemistry_t *out)
+{
+	if (channel == 1u) {
+		out->v_full_mv = CH2_FULL_CHARGE_MV;
+		out->v_storage_mv = CH2_STORAGE_MV;
+		out->v_min_cutoff_mv = CH2_SAFE_CUTOFF_MV;
+		out->v_dsg_menu_max_mv = CH2_DSG_MENU_MAX_MV;
+		out->v_trickle_enter_mv = CH2_TRICKLE_ENTER_MV;
+		out->v_trickle_exit_mv = CH2_TRICKLE_EXIT_MV;
+		out->i_trickle_ma = CH2_TRICKLE_CURRENT_MA;
+		out->soc_lut_count = CH2_SOC_LUT_COUNT;
+		out->soc_voltage_mv = CH2_SOC_VOLTAGE_MV;
+		out->soc_percent = CH2_SOC_PERCENT;
+	} else {
+		out->v_full_mv = CH1_FULL_CHARGE_MV;
+		out->v_storage_mv = CH1_STORAGE_MV;
+		out->v_min_cutoff_mv = CH1_SAFE_CUTOFF_MV;
+		out->v_dsg_menu_max_mv = CH1_DSG_MENU_MAX_MV;
+		out->v_trickle_enter_mv = CH1_TRICKLE_ENTER_MV;
+		out->v_trickle_exit_mv = CH1_TRICKLE_EXIT_MV;
+		out->i_trickle_ma = CH1_TRICKLE_CURRENT_MA;
+		out->soc_lut_count = CH1_SOC_LUT_COUNT;
+		out->soc_voltage_mv = CH1_SOC_VOLTAGE_MV;
+		out->soc_percent = CH1_SOC_PERCENT;
+	}
+}
+
+uint32_t Channel_GetCycleElapsedMs(uint8_t channel)
+{
+	if (channel >= ACTIVE_CHANNELS) {
+		return 0u;
+	}
+	if (g_channels[channel].top_state == STATE_RUNNING) {
+		return sys_millis() - g_channels[channel].cycle_start_ms;
+	}
+	return g_channels[channel].cycle_elapsed_ms;
+}
 
 static uint16_t s_failed_tests = 0u;
 static uint16_t s_passed_tests = 0u;
@@ -99,17 +157,12 @@ static void test_pinout_and_safe_boot(void)
 /* 2. Frequency Calculations */
 static void test_frequencies(void)
 {
-	/* Timer1/2 57.6 kHz Fast PWM */
-	uint32_t f_pwm = F_CPU / (1UL * 256UL);
-	TEST_ASSERT(f_pwm == 57600UL);
-
-	/* Timer0 1.000 ms CTC Timebase */
-	uint32_t f_t0 = F_CPU / (64UL * (TIMER0_OCR0A + 1UL));
-	TEST_ASSERT(f_t0 == 1001UL || f_t0 == 1002UL);
-
-	/* Buzzer 2.3 kHz Half-period */
-	uint32_t half_ticks = 115200UL / BUZZER_FREQUENCY_HZ;
-	TEST_ASSERT(half_ticks == 50UL); /* 50 * (64 / 14745600) = 217.01 us */
+	/* Timer1 runs 9-bit PWM; Timer2 runs 8-bit PWM. */
+	uint32_t f_timer1 = F_CPU / ((uint32_t)CHG_PWM_9BIT_TOP + 1UL);
+	uint32_t f_timer2 = F_CPU / 256UL;
+	TEST_ASSERT(f_timer1 == 28800UL);
+	TEST_ASSERT(f_timer2 == 57600UL);
+	TEST_ASSERT(TIMER0_FREQ_HZ == 19200u);
 }
 
 /* 3. Chemistry Limits & SoC LUT Verification */
@@ -145,45 +198,90 @@ static void test_charging_state_machine(void)
 
 	/* Case 1: CH1 battery deeply depleted (2600 mV < 2800 mV trickle enter) */
 	g_sys_millis = 100u;
-	g_ina233_sample_valid[0] = true;
-	g_ina233_samples[0].bus_voltage_v = 2.60f;
-	g_ina233_samples[0].current_ma = 50.0f;
+	g_channels[0].sample_valid = true;
+	g_channels[0].v_bat_mv = 2600u;
+	g_channels[0].i_bat_ma = 50;
 
-	charging_start(0, 500u, CH1_FULL_CHARGE_MV);
+	charging_start(0, 1200u, CH1_FULL_CHARGE_MV);
 	TEST_ASSERT(charging_get_state(0) == CHG_STATE_TRICKLE);
 
-	/* In trickle charge, current is capped at 100 mA */
+	/* In trickle charge, the setpoint ramps toward its chemistry cap. */
 	g_sys_millis = 110u; /* pass 5ms deadtime */
-	uint8_t pwm = charging_control_step(0, 2600u, 50);
-	TEST_ASSERT(pwm > 0);
+	uint8_t pwm = charging_control_step(0, 2600u, 0);
+	for (uint8_t tick = 0u; tick < 40u; ++tick) {
+		g_sys_millis += 20u;
+		pwm = charging_control_step(0, 2600u, 0);
+	}
+	TEST_ASSERT(charging_get_i_ref(0) == CH1_TRICKLE_CURRENT_MA);
+	TEST_ASSERT(pwm > 0u);
 
 	/* Battery charges up to 3000 mV (trickle exit) -> auto transition to CC */
+	g_sys_millis += 20u;
 	charging_control_step(0, 3000u, 90);
 	TEST_ASSERT(charging_get_state(0) == CHG_STATE_CC);
 
 	/* CC Phase regulates current up to target voltage */
-	pwm = charging_control_step(0, 3700u, 450);
+	g_sys_millis += 20u;
+	pwm = charging_control_step(0, 3700u, 100);
 	TEST_ASSERT(charging_get_state(0) == CHG_STATE_CC);
 
-	/* Battery reaches 4200 mV (target voltage) -> transition to CV */
-	charging_control_step(0, 4200u, 500);
+	/* CV selection is voltage-loop driven and the displayed state has 300 ms dwell. */
+	for (uint8_t tick = 0u; tick < 20u; ++tick) {
+		g_sys_millis += 20u;
+		pwm = charging_control_step(0, 4210u, 100);
+	}
 	TEST_ASSERT(charging_get_state(0) == CHG_STATE_CV);
 
-	/* CV Phase: current tapers down. Cutoff threshold = max(50, 0.05*500) = 50 mA.
-	 * Simulate 3 consecutive seconds with current <= 50 mA */
-	g_sys_millis = 1000u;
-	charging_control_step(0, 4200u, 40); /* start taper timer */
+	/* Termination requires 5 s minimum run and 3 s of CV taper current. */
+	g_sys_millis = 5100u;
+	charging_control_step(0, 4210u, 40);
 	TEST_ASSERT(charging_get_state(0) == CHG_STATE_CV);
 
-	g_sys_millis = 3500u; /* 2.5 seconds */
-	charging_control_step(0, 4200u, 40);
-	TEST_ASSERT(charging_get_state(0) == CHG_STATE_CV);
-
-	g_sys_millis = 4100u; /* > 3.0 seconds */
-	charging_control_step(0, 4200u, 40);
+	g_sys_millis = 8100u;
+	charging_control_step(0, 4210u, 40);
 	TEST_ASSERT(charging_get_state(0) == CHG_STATE_DONE);
 	TEST_ASSERT(charging_is_done(0) == true);
 	TEST_ASSERT(OCR1A == 0); /* PMOS turned OFF */
+
+	/* Independent over-voltage guard must cut PWM immediately. */
+	g_sys_millis = 9000u;
+	g_channels[0].v_bat_mv = 4200u;
+	charging_start(0, 1200u, CH1_FULL_CHARGE_MV);
+	g_sys_millis += CHANNEL_DEADTIME_MS;
+	charging_control_step(0, 4251u, 0);
+	TEST_ASSERT(charging_get_pwm(0) == 0u);
+}
+
+static void test_charging_limiter_qualification(void)
+{
+	charging_init();
+	charging_test_limiter_init(0u, 1200u);
+	charging_test_limiter_step(0u, 0u, true, 0);
+	for (uint16_t now = 20u; now <= 900u; now = (uint16_t)(now + 20u)) {
+		charging_test_limiter_step(0u, now, true, 0);
+	}
+	TEST_ASSERT(!charging_is_limited(0u));
+
+	/* Saturation stays active, but reaching 90% current breaks the hold interval. */
+	charging_test_limiter_step(0u, 920u, true, 1080);
+	TEST_ASSERT(!charging_is_limited(0u));
+	for (uint16_t now = 940u; now <= 1920u; now = (uint16_t)(now + 20u)) {
+		charging_test_limiter_step(0u, now, true, 0);
+	}
+	TEST_ASSERT(!charging_is_limited(0u));
+	charging_test_limiter_step(0u, 1940u, true, 0);
+	TEST_ASSERT(charging_is_limited(0u));
+	TEST_ASSERT(charging_get_state(0u) == CHG_STATE_LIMITED);
+
+	/* Uninterrupted saturation still invokes the genuine limiter at its hold time. */
+	charging_test_limiter_init(0u, 1200u);
+	charging_test_limiter_step(0u, 3000u, true, 0);
+	for (uint16_t now = 3020u; now < 4000u; now = (uint16_t)(now + 20u)) {
+		charging_test_limiter_step(0u, now, true, 0);
+	}
+	TEST_ASSERT(!charging_is_limited(0u));
+	charging_test_limiter_step(0u, 4000u, true, 0);
+	TEST_ASSERT(charging_is_limited(0u));
 }
 
 /* 5. Discharging Subsystem: Deadtime, Cutoff, and Wrap-around Menu */
@@ -218,7 +316,7 @@ static void test_discharging_state_machine(void)
 	discharging_control_step(0, 3800u);
 	TEST_ASSERT((PORTB & (1 << PB0)) != 0);
 
-	/* V_bat drops <= cutoff (3600 mV) -> requires 3 consecutive samples */
+	/* A loaded cutoff is checked after the 300 ms rest period. */
 	discharging_control_step(0, 3600u);
 	TEST_ASSERT(discharging_get_state(0) == DSG_STATE_ACTIVE);
 
@@ -226,8 +324,23 @@ static void test_discharging_state_machine(void)
 	TEST_ASSERT(discharging_get_state(0) == DSG_STATE_ACTIVE);
 
 	discharging_control_step(0, 3580u); /* 3rd sample */
-	TEST_ASSERT(discharging_get_state(0) == DSG_STATE_DONE);
+	TEST_ASSERT(discharging_get_state(0) == DSG_STATE_REST_CHECK);
 	TEST_ASSERT((PORTB & (1 << PB0)) == 0); /* NMOS turned OFF */
+
+	/* Rest voltage above cutoff resumes discharge instead of stopping early. */
+	g_sys_millis = 5310u;
+	discharging_control_step(0, 3615u);
+	TEST_ASSERT(discharging_get_state(0) == DSG_STATE_ACTIVE);
+
+	g_sys_millis += CHANNEL_DEADTIME_MS;
+	discharging_control_step(0, 3600u);
+	discharging_control_step(0, 3590u);
+	discharging_control_step(0, 3580u);
+	TEST_ASSERT(discharging_get_state(0) == DSG_STATE_REST_CHECK);
+	g_sys_millis += 300u;
+	discharging_control_step(0, 3600u);
+	TEST_ASSERT(discharging_get_state(0) == DSG_STATE_DONE);
+	TEST_ASSERT((PORTB & (1 << PB0)) == 0); /* NMOS remains OFF */
 }
 
 /* 6. Storage Subsystem: Cases A, B, C */
@@ -242,21 +355,21 @@ static void test_storage_subsystem(void)
 
 	/* Settle for 200 ms */
 	g_sys_millis = 6250u;
-	storage_advance(0, 3810u);
+	storage_advance(0, 3810u, 0);
 	TEST_ASSERT(storage_get_state(0) == STG_STATE_DONE);
 
 	/* Case B: Under storage voltage (3500 mV < 3780 mV) -> charge */
 	g_sys_millis = 7000u;
 	storage_start(0, 500u);
 	g_sys_millis = 7250u;
-	storage_advance(0, 3500u);
+	storage_advance(0, 3500u, 0);
 	TEST_ASSERT(storage_get_state(0) == STG_STATE_SUB_CHARGE);
 
 	/* Case C: Over storage voltage (4100 mV > 3820 mV) -> discharge */
 	g_sys_millis = 8000u;
 	storage_start(0, 500u);
 	g_sys_millis = 8250u;
-	storage_advance(0, 4100u);
+	storage_advance(0, 4100u, 0);
 	TEST_ASSERT(storage_get_state(0) == STG_STATE_SUB_DISCHARGE);
 }
 
@@ -293,24 +406,24 @@ static void test_encoder_sensitivity(void)
 	/* Reset accumulator */
 	Encoder_ResetAccumulator();
 
-	/* Menu navigation (is_value_picking == false): 2 ticks required */
+	/* Both navigation and value changes use the configured two-tick action. */
 	Encoder_SimulateDetent(1);
 	TEST_ASSERT(Encoder_GetStep(false) == 0); /* 1 detent = no step */
 
 	Encoder_SimulateDetent(1);
-	TEST_ASSERT(Encoder_GetStep(false) == 1); /* 2 detents = 1 menu step */
+	TEST_ASSERT(Encoder_GetStep(false) == -1); /* configured direction is inverted */
 
 	/* Reversal reset: if accumulated +1 and then turns negative */
 	Encoder_SimulateDetent(1);
 	Encoder_SimulateDetent(-1); /* direction reversed */
 	TEST_ASSERT(Encoder_GetStep(false) == 0);
 
-	/* Value picking (is_value_picking == true): 1 tick required */
+	/* is_value_picking does not change the hardware action threshold. */
 	Encoder_SimulateDetent(1);
-	TEST_ASSERT(Encoder_GetStep(true) == 1); /* 1 detent = 1 value step */
+	TEST_ASSERT(Encoder_GetStep(true) == 0);
 
-	Encoder_SimulateDetent(-1);
-	TEST_ASSERT(Encoder_GetStep(true) == -1); /* 1 detent = 1 value step */
+	Encoder_SimulateDetent(1);
+	TEST_ASSERT(Encoder_GetStep(true) == -1);
 }
 
 int main(void)
@@ -319,6 +432,7 @@ int main(void)
 	test_frequencies();
 	test_chemistry_profiles();
 	test_charging_state_machine();
+	test_charging_limiter_qualification();
 	test_discharging_state_machine();
 	test_storage_subsystem();
 	test_capacity_subsystem();

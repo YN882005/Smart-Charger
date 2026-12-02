@@ -6,27 +6,26 @@
 #include "config.h"
 #include "Charging.h"
 #include "Discharging.h"
-#include "Buzzer.h"
 
-static storage_state_t stg_state[TOTAL_CHANNELS] = {
-	STG_STATE_IDLE, STG_STATE_IDLE, STG_STATE_IDLE, STG_STATE_IDLE
-};
-static uint16_t stg_charge_current_ma[TOTAL_CHANNELS] = {0u, 0u, 0u, 0u};
-static uint32_t stg_settle_start_millis[TOTAL_CHANNELS] = {0u, 0u, 0u, 0u};
+static storage_state_t stg_state[ACTIVE_CHANNELS];
+static uint16_t stg_charge_current_ma[ACTIVE_CHANNELS];
+static uint32_t stg_settle_start_millis[ACTIVE_CHANNELS];
+static uint32_t stg_last_dsg_ms[ACTIVE_CHANNELS];
 
 void storage_init(void)
 {
 	uint8_t ch;
-	for (ch = 0u; ch < TOTAL_CHANNELS; ++ch) {
+	for (ch = 0u; ch < ACTIVE_CHANNELS; ++ch) {
 		stg_state[ch] = STG_STATE_IDLE;
 		stg_charge_current_ma[ch] = 0u;
 		stg_settle_start_millis[ch] = 0u;
+		stg_last_dsg_ms[ch] = 0u;
 	}
 }
 
 void storage_start(uint8_t channel, uint16_t charge_current_ma)
 {
-	if (channel >= TOTAL_CHANNELS) {
+	if (channel >= ACTIVE_CHANNELS) {
 		return;
 	}
 
@@ -41,7 +40,7 @@ void storage_start(uint8_t channel, uint16_t charge_current_ma)
 
 void storage_stop(uint8_t channel)
 {
-	if (channel >= TOTAL_CHANNELS) {
+	if (channel >= ACTIVE_CHANNELS) {
 		return;
 	}
 
@@ -58,7 +57,7 @@ void storage_task(void)
 
 storage_state_t storage_get_state(uint8_t channel)
 {
-	if (channel >= TOTAL_CHANNELS) {
+	if (channel >= ACTIVE_CHANNELS) {
 		return STG_STATE_IDLE;
 	}
 	return stg_state[channel];
@@ -66,7 +65,7 @@ storage_state_t storage_get_state(uint8_t channel)
 
 bool storage_is_active(uint8_t channel)
 {
-	if (channel >= TOTAL_CHANNELS) {
+	if (channel >= ACTIVE_CHANNELS) {
 		return false;
 	}
 	return stg_state[channel] == STG_STATE_ASSESS
@@ -76,15 +75,15 @@ bool storage_is_active(uint8_t channel)
 
 bool storage_is_done(uint8_t channel)
 {
-	if (channel >= TOTAL_CHANNELS) {
+	if (channel >= ACTIVE_CHANNELS) {
 		return false;
 	}
 	return stg_state[channel] == STG_STATE_DONE;
 }
 
-void storage_advance(uint8_t channel, uint16_t v_bat_mv)
+void storage_advance(uint8_t channel, uint16_t v_bat_mv, int16_t i_bat_ma)
 {
-	if (channel >= TOTAL_CHANNELS) {
+	if (channel >= ACTIVE_CHANNELS) {
 		return;
 	}
 
@@ -92,12 +91,15 @@ void storage_advance(uint8_t channel, uint16_t v_bat_mv)
 		return;
 	}
 
-	uint16_t v_storage = (channel == 0u) ? CH1_STORAGE_MV : CH2_STORAGE_MV;
+	batt_chemistry_t chem;
+	Channel_GetChemistry(channel, &chem);
+	uint16_t v_storage = chem.v_storage_mv;
+	uint32_t now = sys_millis();
 
 	switch (stg_state[channel]) {
 	case STG_STATE_ASSESS:
 		/* 200 ms settling with FETs OFF */
-		if (sys_millis() - stg_settle_start_millis[channel] >= 200u) {
+		if (now - stg_settle_start_millis[channel] >= STORAGE_SETTLE_MS) {
 			int32_t diff = (int32_t)v_bat_mv - (int32_t)v_storage;
 			if (diff < 0) diff = -diff;
 
@@ -106,7 +108,6 @@ void storage_advance(uint8_t channel, uint16_t v_bat_mv)
 				charging_stop(channel);
 				discharging_stop(channel);
 				stg_state[channel] = STG_STATE_DONE;
-				Buzzer_PlayCompleteMelody();
 			} else if (v_bat_mv < (v_storage - STORAGE_DEADBAND_MV)) {
 				/* Case B: Under storage voltage -> charge smoothly up to V_STORAGE */
 				stg_state[channel] = STG_STATE_SUB_CHARGE;
@@ -114,24 +115,28 @@ void storage_advance(uint8_t channel, uint16_t v_bat_mv)
 			} else {
 				/* Case C: Over storage voltage -> discharge down to V_STORAGE */
 				stg_state[channel] = STG_STATE_SUB_DISCHARGE;
+				stg_last_dsg_ms[channel] = now;
 				discharging_start(channel, v_storage);
 			}
 		}
 		break;
 
 	case STG_STATE_SUB_CHARGE:
+		charging_control_step(channel, v_bat_mv, i_bat_ma);
 		if (charging_is_done(channel)) {
 			charging_stop(channel);
 			stg_state[channel] = STG_STATE_DONE;
-			Buzzer_PlayCompleteMelody();
 		}
 		break;
 
 	case STG_STATE_SUB_DISCHARGE:
+		if ((uint32_t)(now - stg_last_dsg_ms[channel]) >= DISCHARGE_PERIOD_MS) {
+			stg_last_dsg_ms[channel] = now;
+			discharging_control_step(channel, v_bat_mv);
+		}
 		if (discharging_is_done(channel)) {
 			discharging_stop(channel);
 			stg_state[channel] = STG_STATE_DONE;
-			Buzzer_PlayCompleteMelody();
 		}
 		break;
 

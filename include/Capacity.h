@@ -20,7 +20,7 @@ void capacity_menu_disable(uint8_t channel);
 
 bool capacity_test_complete(uint8_t channel);
 uint32_t capacity_measured_mah(uint8_t channel);
-float capacity_measured_energy_wh(uint8_t channel);
+uint32_t capacity_measured_energy_mwh(uint8_t channel);
 uint32_t capacity_get_stage2_elapsed_ms(uint8_t channel);
 
 void capacity_set_device(uint8_t channel, ina233_device_t *device);

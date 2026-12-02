@@ -1,113 +1,331 @@
 #include "Charging.h"
 
+#include <avr/interrupt.h>
 #include <avr/io.h>
+#include <string.h>
 #include <util/atomic.h>
 
 #include "config.h"
 #include "ina233.h"
-#include "Buzzer.h"
-#include "Discharging.h"
 
 #define CHARGE_PORTB_MASK \
 	(_BV(CHARGE1_BIT) | _BV(CHARGE2_BIT) | _BV(CHARGE3_BIT))
+#define DISCHARGE_PORTB_MASK \
+	(_BV(DISCHARGE1_BIT) | _BV(DISCHARGE2_BIT) | _BV(DISCHARGE3_BIT))
 
-/* Per-channel charging state */
-static charging_state_t chg_state[TOTAL_CHANNELS] = {
-	CHG_STATE_IDLE, CHG_STATE_IDLE, CHG_STATE_IDLE, CHG_STATE_IDLE
-};
-static uint16_t chg_current_set_ma[TOTAL_CHANNELS] = {0u, 0u, 0u, 0u};
-static uint16_t chg_target_voltage_mv[TOTAL_CHANNELS] = {0u, 0u, 0u, 0u};
-static uint32_t chg_cv_taper_start_ms[TOTAL_CHANNELS] = {0u, 0u, 0u, 0u};
-static int32_t  chg_pid_integrator[TOTAL_CHANNELS] = {0, 0, 0, 0};
-static uint8_t  chg_current_pwm[TOTAL_CHANNELS] = {0u, 0u, 0u, 0u};
-static uint32_t chg_deadtime_until[TOTAL_CHANNELS] = {0u, 0u, 0u, 0u};
+#define CHG_FLAG_SEEDED          0x01u
+#define CHG_FLAG_LIMITED         0x02u
+#define CHG_FLAG_CV_TAPER        0x04u
+#define CHG_FLAG_OCP_ACTIVE      0x08u
+#define CHG_FLAG_SAT_ACTIVE      0x10u
+#define CHG_FLAG_DWELL_PENDING   0x20u
+#define CHG_FLAG_DWELL_TARGET_CV 0x40u
+#define CHG_FLAG_TERM_ARMED      0x80u
 
-static void charging_set_hardware_pwm(uint8_t channel, uint8_t ocr_value)
+/* Q8.12 scaling: 1 Q8.4 duty unit = 256 Q8.12 units -> max 3840 * 256 = 983040 */
+#define CHG_DUTY_Q12_INT_MAX     ((int32_t)CHG_DUTY_Q12_MAX << 8)
+
+typedef struct {
+	uint16_t i_set_ma;
+	uint16_t i_ref_ma;
+	uint16_t limited_ma;
+	uint16_t v_target_mv;
+	int32_t  i_cc_q12;
+	int32_t  i_cv_q12;
+	uint16_t u_out_q4;
+	uint32_t trickle_start_ms;
+	uint32_t start_ms;
+	uint16_t taper_start_ms;
+	uint16_t dwell_start_ms;
+	uint16_t sat_start_ms;
+	uint16_t ocp_start_ms;
+	uint16_t sat_min_ma;
+	uint16_t sat_max_ma;
+	uint8_t  state;
+	uint8_t  flags;
+} ChgCtrl_t;
+
+/* Per-channel hardware mode & dead-time state */
+static channel_mode_t ch_hw_mode[TOTAL_CHANNELS];
+static channel_mode_t ch_req_mode[TOTAL_CHANNELS];
+static uint32_t ch_deadtime_start_ms[TOTAL_CHANNELS];
+
+static ChgCtrl_t s_chg[ACTIVE_CHANNELS];
+static bool chg_tick_dt_ok = true;
+
+#if defined(DEBUG_CHG_LOG) || defined(DEBUG_OPENLOOP)
+static uint16_t chg_dbg_u_cc[ACTIVE_CHANNELS];
+static uint16_t chg_dbg_u_cv[ACTIVE_CHANNELS];
+static uint8_t  chg_dbg_sat[ACTIVE_CHANNELS];
+#endif
+
+#ifdef DEBUG_OPENLOOP
+static uint16_t chg_ol_ocr8[ACTIVE_CHANNELS];
+static uint32_t chg_ol_step_ms[ACTIVE_CHANNELS];
+#endif
+
+/* 3-bit bit-reversed dither LUT for Timer1 9-bit Fast PWM (28.8 kHz / 8 = 3.6 kHz frame).
+ * 57.6 kHz 8-bit + 4-bit dither exceeded the 25% CPU budget (66/256 = 25.8% CPU);
+ * 28.8 kHz 9-bit + 3-bit dither achieves the same 12-bit resolution at ~14.6% CPU. */
+static const uint8_t s_dither_lut3[8] = { 0u, 4u, 2u, 6u, 1u, 5u, 3u, 7u };
+static volatile uint8_t  s_dither_phase = 0u;
+static volatile uint16_t s_isr_ocr_int[2];
+static volatile uint8_t  s_isr_ocr_frac[2];
+
+ISR(TIMER1_OVF_vect)
 {
-	if (ocr_value > PWM_MAX_DUTY) {
-		ocr_value = PWM_MAX_DUTY;
+	uint8_t p = (uint8_t)((s_dither_phase + 1u) & 0x07u);
+	s_dither_phase = p;
+	uint8_t th = s_dither_lut3[p];
+
+	uint16_t d0 = s_isr_ocr_int[0];
+	if (s_isr_ocr_frac[0] > th) {
+		d0++;
+	}
+	OCR1A = d0;
+
+	uint16_t d1 = s_isr_ocr_int[1];
+	if (s_isr_ocr_frac[1] > th) {
+		d1++;
+	}
+	OCR1B = d1;
+}
+
+static void dsg_write(uint8_t channel, bool on)
+{
+	ChannelDesc_t desc;
+	Channel_GetDesc(channel, &desc);
+
+	ATOMIC_BLOCK(ATOMIC_RESTORESTATE) {
+		if (on) {
+			*desc.dsg_port |= desc.dsg_mask;
+		} else {
+			*desc.dsg_port &= (uint8_t)~desc.dsg_mask;
+		}
+	}
+}
+
+static void pwm_write_q4(uint8_t channel, uint16_t duty_q4, bool allow_openloop)
+{
+	ChannelDesc_t desc;
+	Channel_GetDesc(channel, &desc);
+
+	if (duty_q4 > 0u && ch_hw_mode[channel] != CH_MODE_CHARGE) {
+		duty_q4 = 0u;
 	}
 
-	switch (channel) {
-	case 0u: OCR1A = ocr_value; break;
-	case 1u: OCR1B = ocr_value; break;
-	case 2u: OCR2A = ocr_value; break;
-	case 3u: OCR2B = ocr_value; break;
-	default: break;
+	if (duty_q4 == 0u) {
+		ATOMIC_BLOCK(ATOMIC_RESTORESTATE) {
+			*desc.chg_port |= desc.chg_mask;
+			*desc.tccr_a &= (uint8_t)~desc.com_mask;
+			if (channel < 2u) {
+				s_isr_ocr_int[channel] = 0u;
+				s_isr_ocr_frac[channel] = 0u;
+				if (channel == 0u) {
+					OCR1A = 0u;
+				} else {
+					OCR1B = 0u;
+				}
+				if (s_isr_ocr_int[0] == 0u && s_isr_ocr_frac[0] == 0u
+					&& s_isr_ocr_int[1] == 0u && s_isr_ocr_frac[1] == 0u) {
+					TIMSK1 &= (uint8_t)~_BV(TOIE1);
+				}
+			} else {
+				*desc.ocr_reg = 0u;
+			}
+		}
+		return;
 	}
+
+	uint16_t max_q4 = allow_openloop
+		? (uint16_t)(CHG_PWM_9BIT_TOP * 8u)
+		: CHG_DUTY_Q12_MAX;
+	if (duty_q4 > max_q4) {
+		duty_q4 = max_q4;
+	}
+
+	if (channel < 2u) {
+		/* Avoid OCR==0 inverted-PWM 1-clock spike by clamping active minimum to 1 9-bit count */
+		if (duty_q4 < 8u) {
+			duty_q4 = 8u;
+		}
+		uint16_t ocr_int = duty_q4 >> 3;
+		uint8_t ocr_frac = (uint8_t)(duty_q4 & 0x07u);
+
+		ATOMIC_BLOCK(ATOMIC_RESTORESTATE) {
+			s_isr_ocr_int[channel] = ocr_int;
+			s_isr_ocr_frac[channel] = ocr_frac;
+			if ((*desc.tccr_a & desc.com_mask) == 0u) {
+				if (channel == 0u) {
+					OCR1A = ocr_int;
+				} else {
+					OCR1B = ocr_int;
+				}
+				*desc.tccr_a |= desc.com_mask;
+			}
+			TIMSK1 |= _BV(TOIE1);
+		}
+	} else {
+		uint8_t duty8 = (uint8_t)(duty_q4 >> 4);
+		if (duty8 == 0u) {
+			duty8 = 1u;
+		}
+		if (!allow_openloop && duty8 > PWM_MAX_DUTY) {
+			duty8 = PWM_MAX_DUTY;
+		}
+		ATOMIC_BLOCK(ATOMIC_RESTORESTATE) {
+			*desc.ocr_reg = duty8;
+			*desc.tccr_a |= desc.com_mask;
+		}
+	}
+}
+
+bool Channel_SetMode(uint8_t channel, channel_mode_t mode)
+{
+	if (channel >= TOTAL_CHANNELS) {
+		return false;
+	}
+	if (mode != CH_MODE_OFF && mode != CH_MODE_CHARGE && mode != CH_MODE_DISCHARGE) {
+		Channel_SetMode(channel, CH_MODE_OFF);
+		return false;
+	}
+
+	if (mode == CH_MODE_OFF) {
+		pwm_write_q4(channel, 0u, false);
+		dsg_write(channel, false);
+		ch_hw_mode[channel] = CH_MODE_OFF;
+		ch_req_mode[channel] = CH_MODE_OFF;
+		ch_deadtime_start_ms[channel] = sys_millis();
+		return true;
+	}
+
+	if (ch_hw_mode[channel] == mode) {
+		return true;
+	}
+
+	if (ch_req_mode[channel] != mode) {
+		/* Turn all FETs OFF and begin non-blocking >= 5 ms dead-time */
+		pwm_write_q4(channel, 0u, false);
+		dsg_write(channel, false);
+		ch_hw_mode[channel] = CH_MODE_OFF;
+		ch_req_mode[channel] = mode;
+		ch_deadtime_start_ms[channel] = sys_millis();
+		return false;
+	}
+
+	if ((uint32_t)(sys_millis() - ch_deadtime_start_ms[channel]) < CHANNEL_DEADTIME_MS) {
+		pwm_write_q4(channel, 0u, false);
+		dsg_write(channel, false);
+		return false;
+	}
+
+	/* Dead-time elapsed: ensure opposite stage is OFF before enabling new mode */
+	if (mode == CH_MODE_CHARGE) {
+		dsg_write(channel, false);
+		ch_hw_mode[channel] = CH_MODE_CHARGE;
+	} else {
+		pwm_write_q4(channel, 0u, false);
+		ch_hw_mode[channel] = CH_MODE_DISCHARGE;
+		dsg_write(channel, true);
+	}
+	return true;
+}
+
+static void reset_channel_control_state(uint8_t ch)
+{
+	if (ch >= (uint8_t)ACTIVE_CHANNELS) {
+		return;
+	}
+	memset(&s_chg[ch], 0, sizeof(ChgCtrl_t));
+#if defined(DEBUG_CHG_LOG) || defined(DEBUG_OPENLOOP)
+	chg_dbg_u_cc[ch] = 0u;
+	chg_dbg_u_cv[ch] = 0u;
+	chg_dbg_sat[ch] = 0u;
+#endif
+#ifdef DEBUG_OPENLOOP
+	chg_ol_ocr8[ch] = 0u;
+	chg_ol_step_ms[ch] = 0u;
+#endif
 }
 
 void charging_init(void)
 {
 	uint8_t ch;
 
-	/* Pre-latch HIGH (PMOS OFF) */
-	PORTB |= CHARGE_PORTB_MASK;
-	PORTD |= _BV(CHARGE4_BIT);
+	/* Pre-latch HIGH (PMOS OFF) and LOW (NMOS OFF) */
+	ATOMIC_BLOCK(ATOMIC_RESTORESTATE) {
+		PORTB |= CHARGE_PORTB_MASK;
+		PORTB &= (uint8_t)~DISCHARGE_PORTB_MASK;
+		PORTD |= _BV(CHARGE4_BIT);
+		PORTC &= (uint8_t)~_BV(DISCHARGE4_BIT);
+	}
 
-	DDRB |= CHARGE_PORTB_MASK;
+	DDRB |= CHARGE_PORTB_MASK | DISCHARGE_PORTB_MASK;
 	DDRD |= _BV(CHARGE4_BIT);
+	DDRC |= _BV(DISCHARGE4_BIT);
 
-	/* Initialize Timer1: Fast PWM 8-bit (TOP=0x00FF), prescaler=1, inverting mode.
-	 * 14.7456 MHz / 256 = 57.600 kHz EXACT */
-	TCCR1A = _BV(WGM10) | _BV(COM1A1) | _BV(COM1A0) | _BV(COM1B1) | _BV(COM1B0);
-	TCCR1B = _BV(WGM12) | _BV(CS10);
-	TIMSK1 = 0;
-	OCR1A = 0;
-	OCR1B = 0;
-	TCNT1 = 0;
+	/* Initialize Timer1: Fast PWM 9-bit (Mode 14, ICR1 TOP=511), prescaler=1, COM=00 (safe).
+	 * 14.7456 MHz / 512 = 28.800 kHz EXACT */
+	ATOMIC_BLOCK(ATOMIC_RESTORESTATE) {
+		TIMSK1 = 0u;
+		TCCR1A = _BV(WGM11);
+		TCCR1B = _BV(WGM13) | _BV(WGM12) | _BV(CS10);
+		ICR1 = CHG_PWM_9BIT_TOP;
+		OCR1A = 0u;
+		OCR1B = 0u;
+		TCNT1 = 0u;
+		s_dither_phase = 0u;
+		s_isr_ocr_int[0] = 0u;
+		s_isr_ocr_int[1] = 0u;
+		s_isr_ocr_frac[0] = 0u;
+		s_isr_ocr_frac[1] = 0u;
+	}
 
-	/* Initialize Timer2: Fast PWM 8-bit (TOP=0xFF), prescaler=1, inverting mode.
-	 * 14.7456 MHz / 256 = 57.600 kHz EXACT */
-	TCCR2A = _BV(WGM20) | _BV(WGM21) | _BV(COM2A1) | _BV(COM2A0) | _BV(COM2B1) | _BV(COM2B0);
+	/* Initialize Timer2: Fast PWM 8-bit (TOP=0xFF), prescaler=1, COM=00 (safe).
+	 * Buzzer owns TIMER2_OVF_vect when ACTIVE_CHANNELS <= 2. */
+	TCCR2A = _BV(WGM20) | _BV(WGM21);
 	TCCR2B = _BV(CS20);
-	TIMSK2 = 0;
-	OCR2A = 0;
-	OCR2B = 0;
-	TCNT2 = 0;
+	TIMSK2 = 0u;
+	TCNT2 = 0u;
 
 	for (ch = 0u; ch < TOTAL_CHANNELS; ++ch) {
-		chg_state[ch] = CHG_STATE_IDLE;
-		chg_current_set_ma[ch] = 0u;
-		chg_target_voltage_mv[ch] = 0u;
-		chg_cv_taper_start_ms[ch] = 0u;
-		chg_pid_integrator[ch] = 0;
-		chg_current_pwm[ch] = 0u;
-		chg_deadtime_until[ch] = 0u;
+		ch_hw_mode[ch] = CH_MODE_OFF;
+		ch_req_mode[ch] = CH_MODE_OFF;
+		ch_deadtime_start_ms[ch] = 0u;
+		reset_channel_control_state(ch);
+		Channel_SetMode(ch, CH_MODE_OFF);
 	}
 }
 
 void charging_start(uint8_t channel, uint16_t current_ma, uint16_t target_voltage_mv)
 {
-	if (channel >= TOTAL_CHANNELS) {
+	if (channel >= (uint8_t)ACTIVE_CHANNELS) {
 		return;
 	}
 
-	/* Strict safety interlock: ensure discharge MOSFET is OFF and enforce >= 5 ms dead-time */
-	discharging_stop(channel);
-	charging_set_hardware_pwm(channel, 0u);
-	chg_current_pwm[channel] = 0u;
-	chg_deadtime_until[channel] = sys_millis() + 5u;
+	/* Strict safety interlock via Channel_SetMode: force all FETs OFF and arm >= 5 ms dead-time */
+	Channel_SetMode(channel, CH_MODE_OFF);
+	Channel_SetMode(channel, CH_MODE_CHARGE);
+	reset_channel_control_state(channel);
 
-	chg_current_set_ma[channel] = current_ma;
-	chg_target_voltage_mv[channel] = target_voltage_mv;
-	chg_cv_taper_start_ms[channel] = 0u;
-	chg_pid_integrator[channel] = 0;
+	ChgCtrl_t *c = &s_chg[channel];
+	uint32_t now = sys_millis();
+	c->i_set_ma = current_ma;
+	c->v_target_mv = target_voltage_mv;
+	c->start_ms = now;
+#ifdef DEBUG_OPENLOOP
+	chg_ol_step_ms[channel] = now;
+#endif
 
-	/* Check initial voltage to decide if trickle preconditioning is needed */
-	uint16_t v_trickle = (channel == 0u) ? CH1_TRICKLE_ENTER_MV : CH2_TRICKLE_ENTER_MV;
-	extern volatile ina233_raw_sample_t g_ina233_samples[INA233_CHANNEL_COUNT];
-	extern volatile bool g_ina233_sample_valid[INA233_CHANNEL_COUNT];
+	batt_chemistry_t chem;
+	Channel_GetChemistry(channel, &chem);
 
-	uint16_t v_now_mv = 0u;
-	if (channel < (uint8_t)INA233_CHANNEL_COUNT && g_ina233_sample_valid[channel]) {
-		v_now_mv = (uint16_t)(g_ina233_samples[channel].bus_voltage_v * 1000.0f);
-	}
-
-	if (v_now_mv > 0u && v_now_mv < v_trickle) {
-		chg_state[channel] = CHG_STATE_TRICKLE;
+	uint16_t v_now_mv = g_channels[channel].sample_valid ? g_channels[channel].v_bat_mv : 0u;
+	if (v_now_mv > 0u && v_now_mv < chem.v_trickle_enter_mv) {
+		c->state = (uint8_t)CHG_STATE_TRICKLE;
+		c->trickle_start_ms = now;
 	} else {
-		chg_state[channel] = CHG_STATE_CC;
+		c->state = (uint8_t)CHG_STATE_CC;
 	}
 }
 
@@ -117,11 +335,8 @@ void charging_stop(uint8_t channel)
 		return;
 	}
 
-	charging_set_hardware_pwm(channel, 0u);
-	chg_current_pwm[channel] = 0u;
-	chg_state[channel] = CHG_STATE_IDLE;
-	chg_pid_integrator[channel] = 0;
-	chg_cv_taper_start_ms[channel] = 0u;
+	Channel_SetMode(channel, CH_MODE_OFF);
+	reset_channel_control_state(channel);
 }
 
 void charging_task(void)
@@ -129,179 +344,495 @@ void charging_task(void)
 	/* Handled cooperatively via charging_control_step */
 }
 
+void charging_set_current(uint8_t channel, uint16_t current_ma)
+{
+	if (channel >= (uint8_t)ACTIVE_CHANNELS) {
+		return;
+	}
+	ChgCtrl_t *c = &s_chg[channel];
+	c->i_set_ma = current_ma;
+	c->flags &= (uint8_t)~(CHG_FLAG_LIMITED | CHG_FLAG_SAT_ACTIVE);
+	if (c->state == (uint8_t)CHG_STATE_LIMITED) {
+		c->state = (uint8_t)CHG_STATE_CC;
+	}
+}
+
+void charging_set_tick_dt_ok(bool dt_ok)
+{
+	chg_tick_dt_ok = dt_ok;
+}
+
+void charging_notify_twi_error(uint8_t channel)
+{
+	if (channel >= (uint8_t)ACTIVE_CHANNELS) {
+		return;
+	}
+	/* Never run open-loop on missing telemetry: force OCR=0 immediately */
+	s_chg[channel].u_out_q4 = 0u;
+	pwm_write_q4(channel, 0u, false);
+}
+
 charging_state_t charging_get_state(uint8_t channel)
 {
-	if (channel >= TOTAL_CHANNELS) {
+	if (channel >= (uint8_t)ACTIVE_CHANNELS) {
 		return CHG_STATE_IDLE;
 	}
-	return chg_state[channel];
+	return (charging_state_t)s_chg[channel].state;
+}
+
+uint8_t charging_get_pwm(uint8_t channel)
+{
+	if (channel >= (uint8_t)ACTIVE_CHANNELS) {
+		return 0u;
+	}
+	return (uint8_t)(s_chg[channel].u_out_q4 >> 4);
+}
+
+uint16_t charging_get_pwm_q4(uint8_t channel)
+{
+	if (channel >= (uint8_t)ACTIVE_CHANNELS) {
+		return 0u;
+	}
+	return s_chg[channel].u_out_q4;
+}
+
+uint16_t charging_get_i_ref(uint8_t channel)
+{
+	if (channel >= (uint8_t)ACTIVE_CHANNELS) {
+		return 0u;
+	}
+	return s_chg[channel].i_ref_ma;
+}
+
+uint16_t charging_get_target_voltage(uint8_t channel)
+{
+	if (channel >= (uint8_t)ACTIVE_CHANNELS) {
+		return 0u;
+	}
+	return s_chg[channel].v_target_mv;
 }
 
 bool charging_is_active(uint8_t channel)
 {
-	if (channel >= TOTAL_CHANNELS) {
+	if (channel >= (uint8_t)ACTIVE_CHANNELS) {
 		return false;
 	}
-	return chg_state[channel] == CHG_STATE_TRICKLE
-		|| chg_state[channel] == CHG_STATE_CC
-		|| chg_state[channel] == CHG_STATE_CV;
+	uint8_t st = s_chg[channel].state;
+	return st == (uint8_t)CHG_STATE_TRICKLE
+		|| st == (uint8_t)CHG_STATE_CC
+		|| st == (uint8_t)CHG_STATE_CV
+		|| st == (uint8_t)CHG_STATE_LIMITED;
 }
 
 bool charging_is_done(uint8_t channel)
 {
-	if (channel >= TOTAL_CHANNELS) {
+	if (channel >= (uint8_t)ACTIVE_CHANNELS) {
 		return false;
 	}
-	return chg_state[channel] == CHG_STATE_DONE;
+	return s_chg[channel].state == (uint8_t)CHG_STATE_DONE;
+}
+
+bool charging_is_limited(uint8_t channel)
+{
+	if (channel >= (uint8_t)ACTIVE_CHANNELS) {
+		return false;
+	}
+	return s_chg[channel].state == (uint8_t)CHG_STATE_LIMITED;
 }
 
 bool charging_outputs_are_safe(void)
 {
 	return (PORTB & CHARGE_PORTB_MASK) == CHARGE_PORTB_MASK
-		&& (PORTD & _BV(CHARGE4_BIT)) != 0u;
+		&& (PORTD & _BV(CHARGE4_BIT)) != 0u
+		&& (TCCR1A & (_BV(COM1A1) | _BV(COM1A0) | _BV(COM1B1) | _BV(COM1B0))) == 0u
+		&& (TCCR2A & (_BV(COM2A1) | _BV(COM2A0) | _BV(COM2B1) | _BV(COM2B0))) == 0u;
 }
 
-/* 20 ms PID control step */
-uint8_t charging_control_step(uint8_t channel, uint16_t v_bat_mv, int16_t i_bat_ma)
+#if defined(DEBUG_CHG_LOG) || defined(DEBUG_OPENLOOP)
+void charging_get_debug(uint8_t channel, charging_debug_t *out)
 {
-	if (channel >= TOTAL_CHANNELS) {
-		return 0u;
+	if (out == 0 || channel >= (uint8_t)ACTIVE_CHANNELS) {
+		return;
+	}
+	const ChgCtrl_t *c = &s_chg[channel];
+	out->i_set = c->i_set_ma;
+	out->i_ref = c->i_ref_ma;
+	out->ocr_x16 = c->u_out_q4;
+	out->u_cc = chg_dbg_u_cc[channel];
+	out->u_cv = chg_dbg_u_cv[channel];
+	out->sat = chg_dbg_sat[channel];
+	out->mode = c->state;
+}
+#endif
+
+static int16_t clamp_i16(int16_t v, int16_t lo, int16_t hi)
+{
+	if (v < lo) return lo;
+	if (v > hi) return hi;
+	return v;
+}
+
+static int32_t step_int_q12(int32_t cur, int32_t delta)
+{
+	int32_t next = cur + delta;
+	if (next < 0L) return 0L;
+	if (next > CHG_DUTY_Q12_INT_MAX) return CHG_DUTY_Q12_INT_MAX;
+	return next;
+}
+
+static int16_t div_pow2_sym(int16_t val, uint8_t shift)
+{
+	if (val >= 0) {
+		return val >> shift;
+	}
+	return -((-val) >> shift);
+}
+
+static uint16_t step_slew_u16(uint16_t cur, uint16_t target, uint16_t step)
+{
+	if (cur < target) {
+		uint16_t next = (uint16_t)(cur + step);
+		return (next > target) ? target : next;
+	}
+	if (cur > target) {
+		return (cur > step && (uint16_t)(cur - step) > target)
+			? (uint16_t)(cur - step)
+			: target;
+	}
+	return target;
+}
+
+static void latch_fault_off(uint8_t channel, uint8_t fault_code)
+{
+	Channel_SetMode(channel, CH_MODE_OFF);
+	s_chg[channel].u_out_q4 = 0u;
+	s_chg[channel].state = (uint8_t)CHG_STATE_FAULT;
+	g_channels[channel].fault_code = fault_code;
+	g_channels[channel].top_state = STATE_FAULT;
+	g_channels[channel].owner = MODE_OWNER_NONE;
+}
+
+static void update_limiter_saturation(ChgCtrl_t *c, uint16_t now16,
+	bool saturated_cc, int16_t i_bat_ma)
+{
+	if (c->state == (uint8_t)CHG_STATE_TRICKLE) {
+		return;
 	}
 
-	/* Enforce >= 5 ms deadtime on transitions */
-	if (sys_millis() < chg_deadtime_until[channel]) {
-		charging_set_hardware_pwm(channel, 0u);
-		return 0u;
-	}
-
-	uint16_t v_target = chg_target_voltage_mv[channel];
-	if (v_target == 0u) {
-		v_target = (channel == 0u) ? CH1_FULL_CHARGE_MV : CH2_FULL_CHARGE_MV;
-	}
-
-	uint8_t pwm = chg_current_pwm[channel];
-
-	switch (chg_state[channel]) {
-	case CHG_STATE_IDLE:
-	case CHG_STATE_DONE:
-	case CHG_STATE_FAULT:
-		pwm = 0u;
-		break;
-
-	case CHG_STATE_TRICKLE: {
-		uint16_t trickle_exit = (channel == 0u) ? CH1_TRICKLE_EXIT_MV : CH2_TRICKLE_EXIT_MV;
-		if (v_bat_mv >= trickle_exit) {
-			/* Transition automatically to CC charge */
-			chg_state[channel] = CHG_STATE_CC;
-			chg_pid_integrator[channel] = 0;
-			break;
-		}
-
-		/* Regulate current at min(I_set, 100 mA) */
-		uint16_t i_trickle_limit = chg_current_set_ma[channel];
-		if (i_trickle_limit > 100u) {
-			i_trickle_limit = 100u;
-		}
-
-		int16_t error = (int16_t)i_trickle_limit - i_bat_ma;
-		chg_pid_integrator[channel] += (int32_t)error;
-		if (chg_pid_integrator[channel] > 24000) chg_pid_integrator[channel] = 24000;
-		if (chg_pid_integrator[channel] < 0) chg_pid_integrator[channel] = 0;
-
-		int32_t out = (error / 8) + (chg_pid_integrator[channel] / 100);
-		if (out < 0) out = 0;
-		if (out > (int32_t)PWM_MAX_DUTY) out = PWM_MAX_DUTY;
-
-		/* Soft-start step: ramp up by max 2 counts per 20 ms */
-		if (out > (int32_t)pwm + 2) {
-			pwm += 2u;
-		} else if (out < (int32_t)pwm - 2) {
-			pwm -= 2u;
-		} else {
-			pwm = (uint8_t)out;
-		}
-		break;
-	}
-
-	case CHG_STATE_CC: {
-		/* CC Phase: check if voltage reached target -> enter CV */
-		if (v_bat_mv >= v_target) {
-			chg_state[channel] = CHG_STATE_CV;
-			chg_cv_taper_start_ms[channel] = 0u;
-			chg_pid_integrator[channel] = (int32_t)pwm * 100;
-			break;
-		}
-
-		int16_t error = (int16_t)chg_current_set_ma[channel] - i_bat_ma;
-		chg_pid_integrator[channel] += (int32_t)error;
-		if (chg_pid_integrator[channel] > 24000) chg_pid_integrator[channel] = 24000;
-		if (chg_pid_integrator[channel] < 0) chg_pid_integrator[channel] = 0;
-
-		int32_t out = (error / 8) + (chg_pid_integrator[channel] / 100);
-		if (out < 0) out = 0;
-		if (out > (int32_t)PWM_MAX_DUTY) out = PWM_MAX_DUTY;
-
-		/* Soft-start ramp */
-		if (out > (int32_t)pwm + 2) {
-			pwm += 2u;
-		} else if (out < (int32_t)pwm - 2) {
-			pwm -= 2u;
-		} else {
-			pwm = (uint8_t)out;
-		}
-		break;
-	}
-
-	case CHG_STATE_CV: {
-		/* CV Phase: Hold V_bat == v_target by smoothly tapering duty cycle down */
-		int16_t v_err = (int16_t)v_target - (int16_t)v_bat_mv;
-		chg_pid_integrator[channel] += (int32_t)v_err * 2;
-		if (chg_pid_integrator[channel] > 24000) chg_pid_integrator[channel] = 24000;
-		if (chg_pid_integrator[channel] < 0) chg_pid_integrator[channel] = 0;
-
-		int32_t out = (v_err / 4) + (chg_pid_integrator[channel] / 100);
-		if (out < 0) out = 0;
-		if (out > (int32_t)PWM_MAX_DUTY) out = PWM_MAX_DUTY;
-
-		/* Never exceed current limit */
-		if (i_bat_ma > (int16_t)chg_current_set_ma[channel] && out > (int32_t)pwm) {
-			out = pwm;
-		}
-
-		if (out > (int32_t)pwm + 1) {
-			pwm += 1u;
-		} else if (out < (int32_t)pwm - 1) {
-			pwm -= 1u;
-		} else {
-			pwm = (uint8_t)out;
-		}
-
-		/* Termination condition:
-		 * I_measured <= max(50 mA, 0.05 * I_set) for 3 consecutive seconds */
-		uint16_t i_cutoff = (uint16_t)((uint32_t)chg_current_set_ma[channel] * 5UL / 100UL);
-		if (i_cutoff < 50u) {
-			i_cutoff = 50u;
-		}
-
-		if (i_bat_ma <= (int16_t)i_cutoff) {
-			uint32_t now = sys_millis();
-			if (chg_cv_taper_start_ms[channel] == 0u) {
-				chg_cv_taper_start_ms[channel] = now;
-			} else if (now - chg_cv_taper_start_ms[channel] >= 3000u) {
-				/* Full charge complete! */
-				chg_state[channel] = CHG_STATE_DONE;
-				pwm = 0u;
-				charging_set_hardware_pwm(channel, 0u);
-				Buzzer_PlayCompleteMelody();
+	if ((c->flags & CHG_FLAG_LIMITED) == 0u) {
+		uint16_t thresh_90 = (uint16_t)((c->i_ref_ma * 9u) / 10u);
+		if (saturated_cc && c->i_ref_ma > CHG_CUTOFF_CURRENT_MA
+			&& i_bat_ma < (int16_t)thresh_90) {
+			uint16_t cur_ma = (i_bat_ma > 0) ? (uint16_t)i_bat_ma : 0u;
+			if ((c->flags & CHG_FLAG_SAT_ACTIVE) == 0u) {
+				c->flags |= CHG_FLAG_SAT_ACTIVE;
+				c->sat_start_ms = now16;
+				c->sat_min_ma = cur_ma;
+				c->sat_max_ma = cur_ma;
+			} else {
+				if (cur_ma < c->sat_min_ma) c->sat_min_ma = cur_ma;
+				if (cur_ma > c->sat_max_ma) c->sat_max_ma = cur_ma;
+				if ((uint16_t)(now16 - c->sat_start_ms) >= CHG_LIMITED_HOLD_MS) {
+					uint16_t base = (c->sat_min_ma > CHG_CUTOFF_CURRENT_MA)
+						? (uint16_t)((c->sat_min_ma / 50u) * 50u)
+						: CHG_CUTOFF_CURRENT_MA;
+					if ((uint16_t)(c->sat_max_ma - c->sat_min_ma) > 40u && base >= 100u) {
+						base = (uint16_t)(base - 50u);
+					}
+					c->limited_ma = base;
+					c->i_ref_ma = base;
+					c->flags |= CHG_FLAG_LIMITED;
+					c->flags &= (uint8_t)~CHG_FLAG_SAT_ACTIVE;
+					c->state = (uint8_t)CHG_STATE_LIMITED;
+				}
 			}
 		} else {
-			chg_cv_taper_start_ms[channel] = 0u;
+			c->flags &= (uint8_t)~CHG_FLAG_SAT_ACTIVE;
 		}
-		break;
+	} else if (saturated_cc && c->limited_ma >= 150u
+		&& i_bat_ma < (int16_t)(c->limited_ma - 25u)) {
+		/* Already LIMITED: ratchet down 50 mA if still pinned at max and drooping. */
+		if ((c->flags & CHG_FLAG_SAT_ACTIVE) == 0u) {
+			c->flags |= CHG_FLAG_SAT_ACTIVE;
+			c->sat_start_ms = now16;
+		} else if ((uint16_t)(now16 - c->sat_start_ms) >= CHG_LIMITED_HOLD_MS) {
+			c->limited_ma = (uint16_t)(c->limited_ma - 50u);
+			c->i_ref_ma = c->limited_ma;
+			c->sat_start_ms = now16;
+		}
+	} else {
+		c->flags &= (uint8_t)~CHG_FLAG_SAT_ACTIVE;
 	}
+}
+
+#ifdef CHG_TESTING
+void charging_test_limiter_init(uint8_t channel, uint16_t current_ma)
+{
+	if (channel >= (uint8_t)ACTIVE_CHANNELS) {
+		return;
+	}
+	reset_channel_control_state(channel);
+	s_chg[channel].i_set_ma = current_ma;
+	s_chg[channel].i_ref_ma = current_ma;
+	s_chg[channel].state = (uint8_t)CHG_STATE_CC;
+}
+
+void charging_test_limiter_step(uint8_t channel, uint16_t now_ms,
+	bool saturated_cc, int16_t i_bat_ma)
+{
+	if (channel >= (uint8_t)ACTIVE_CHANNELS) {
+		return;
+	}
+	update_limiter_saturation(&s_chg[channel], now_ms, saturated_cc, i_bat_ma);
+}
+#endif
+
+/* 20 ms dual-loop min-selector PI control step */
+uint8_t charging_control_step(uint8_t channel, uint16_t v_bat_mv, int16_t i_bat_ma)
+{
+	if (channel >= (uint8_t)ACTIVE_CHANNELS) {
+		return 0u;
 	}
 
-	chg_current_pwm[channel] = pwm;
-	charging_set_hardware_pwm(channel, pwm);
-	return pwm;
+	ChgCtrl_t *c = &s_chg[channel];
+	if (c->state == (uint8_t)CHG_STATE_IDLE
+		|| c->state == (uint8_t)CHG_STATE_DONE
+		|| c->state == (uint8_t)CHG_STATE_FAULT) {
+		Channel_SetMode(channel, CH_MODE_OFF);
+		c->u_out_q4 = 0u;
+		return 0u;
+	}
+
+	/* Enforce >= 5 ms deadtime via Channel_SetMode */
+	if (!Channel_SetMode(channel, CH_MODE_CHARGE)) {
+		pwm_write_q4(channel, 0u, false);
+		return 0u;
+	}
+
+	batt_chemistry_t chem;
+	Channel_GetChemistry(channel, &chem);
+
+	uint16_t v_target = (c->v_target_mv != 0u) ? c->v_target_mv : chem.v_full_mv;
+	uint32_t now = sys_millis();
+	uint16_t now16 = (uint16_t)now;
+
+	if ((c->flags & CHG_FLAG_TERM_ARMED) == 0u
+		&& (uint32_t)(now - c->start_ms) >= CHG_TERM_MIN_RUN_MS) {
+		c->flags |= CHG_FLAG_TERM_ARMED;
+	}
+
+#ifdef DEBUG_OPENLOOP
+	if (i_bat_ma > 1300 || v_bat_mv > (uint16_t)(v_target + CHG_OVP_CUT_MV)) {
+		latch_fault_off(channel, (i_bat_ma > 1300) ? FAULT_OCP : FAULT_OVP);
+		return 0u;
+	}
+	if ((uint32_t)(now - chg_ol_step_ms[channel]) >= 500UL) {
+		chg_ol_step_ms[channel] = now;
+		chg_ol_ocr8[channel] += 4u;
+	}
+	if (chg_ol_ocr8[channel] > 252u) {
+		Channel_SetMode(channel, CH_MODE_OFF);
+		c->u_out_q4 = 0u;
+		c->state = (uint8_t)CHG_STATE_DONE;
+		return 0u;
+	}
+	uint16_t ol_q4 = (uint16_t)(chg_ol_ocr8[channel] * 16u);
+	c->u_out_q4 = ol_q4;
+	chg_dbg_u_cc[channel] = ol_q4;
+	chg_dbg_u_cv[channel] = ol_q4;
+	chg_dbg_sat[channel] = 0u;
+	pwm_write_q4(channel, ol_q4, true);
+	return (uint8_t)(ol_q4 >> 4);
+#endif
+
+	/* Trickle timeout & exit management */
+	if (c->state == (uint8_t)CHG_STATE_TRICKLE) {
+		if (c->trickle_start_ms != 0u
+			&& (uint32_t)(now - c->trickle_start_ms) >= 1800000UL) {
+			latch_fault_off(channel, FAULT_TIMEOUT);
+			return 0u;
+		}
+		if (v_bat_mv >= chem.v_trickle_exit_mv) {
+			c->state = (uint8_t)CHG_STATE_CC;
+			c->trickle_start_ms = 0u;
+		}
+	}
+
+	uint16_t i_target_ma = c->i_set_ma;
+	if (c->state == (uint8_t)CHG_STATE_TRICKLE) {
+		if (i_target_ma > chem.i_trickle_ma) {
+			i_target_ma = chem.i_trickle_ma;
+		}
+		if (i_target_ma > 100u) {
+			i_target_ma = 100u;
+		}
+	} else if ((c->flags & CHG_FLAG_LIMITED) != 0u) {
+		i_target_ma = c->limited_ma;
+	}
+
+	/* Immediate hardware safety checks */
+	if (v_bat_mv > (uint16_t)(v_target + CHG_OVP_CUT_MV)) {
+		c->u_out_q4 = 0u;
+		c->i_cv_q12 = 0L;
+		c->i_cc_q12 = 0L;
+		pwm_write_q4(channel, 0u, false);
+#if defined(DEBUG_CHG_LOG) || defined(DEBUG_OPENLOOP)
+		chg_dbg_u_cc[channel] = 0u;
+		chg_dbg_u_cv[channel] = 0u;
+		chg_dbg_sat[channel] = 2u;
+#endif
+		return 0u;
+	}
+
+	uint16_t i_ocp_base = (c->i_ref_ma > 0u) ? c->i_ref_ma : i_target_ma;
+	int16_t i_ocp_thresh = (int16_t)(((i_ocp_base * 13u) / 10u) + 100u);
+	if (i_bat_ma > i_ocp_thresh) {
+		if ((c->flags & CHG_FLAG_OCP_ACTIVE) == 0u) {
+			c->flags |= CHG_FLAG_OCP_ACTIVE;
+			c->ocp_start_ms = now16;
+		} else if ((uint16_t)(now16 - c->ocp_start_ms) >= CHG_OCP_HOLD_MS) {
+			latch_fault_off(channel, FAULT_OCP);
+			return 0u;
+		}
+	} else {
+		c->flags &= (uint8_t)~CHG_FLAG_OCP_ACTIVE;
+	}
+
+	/* Soft-start from OCR=0 up to conservative feed-forward duty below OCV (791/1024 ~= 4096/5300) */
+	if ((c->flags & CHG_FLAG_SEEDED) == 0u) {
+		uint16_t u_ff = (uint16_t)(((uint32_t)v_bat_mv * 791UL) >> 10);
+		if (u_ff > CHG_DUTY_Q12_MAX) {
+			u_ff = CHG_DUTY_Q12_MAX;
+		}
+		if (i_bat_ma >= 10 || c->u_out_q4 >= u_ff) {
+			int32_t seed_q12 = (int32_t)c->u_out_q4 << 8;
+			c->i_cc_q12 = seed_q12;
+			c->i_cv_q12 = seed_q12;
+			c->flags |= CHG_FLAG_SEEDED;
+		} else {
+			uint16_t next_u = (uint16_t)(c->u_out_q4 + CHG_SOFTSTART_STEP_Q4);
+			if (next_u > u_ff) {
+				next_u = u_ff;
+			}
+			c->u_out_q4 = next_u;
+			pwm_write_q4(channel, next_u, false);
+#if defined(DEBUG_CHG_LOG) || defined(DEBUG_OPENLOOP)
+			chg_dbg_u_cc[channel] = next_u;
+			chg_dbg_u_cv[channel] = next_u;
+			chg_dbg_sat[channel] = 0u;
+#endif
+			return (uint8_t)(next_u >> 4);
+		}
+	}
+
+	/* Setpoint slew <= 500 mA/s */
+	if ((c->flags & CHG_FLAG_LIMITED) == 0u) {
+		c->i_ref_ma = step_slew_u16(c->i_ref_ma, i_target_ma, CHG_I_SLEW_MA_PER_TICK);
+	}
+
+	/* Dual-loop PI controllers in Q8.12 / Q8.4 */
+	int16_t e_cc = clamp_i16((int16_t)c->i_ref_ma - i_bat_ma, -1500, 1500);
+	int16_t e_cv = clamp_i16((int16_t)v_target - (int16_t)v_bat_mv, -1000, 1000);
+
+	/* Kp_cc = 8/256 = 1/32 (>>5), Kp_cv = 16/256 = 1/16 (>>4) */
+	int16_t p_cc_q4 = div_pow2_sym(e_cc, 5u);
+	int16_t p_cv_q4 = div_pow2_sym(e_cv, 4u);
+
+	/* Ki_cc_tick = 20/256, Ki_cv_tick = 48/256 */
+	int32_t d_i_cc_q12 = chg_tick_dt_ok ? ((int32_t)e_cc * CHG_CC_KI_TICK_Q8) : 0L;
+	int32_t d_i_cv_q12 = chg_tick_dt_ok ? ((int32_t)e_cv * CHG_CV_KI_TICK_Q8) : 0L;
+
+	int32_t i_cc_next = step_int_q12(c->i_cc_q12, d_i_cc_q12);
+	int32_t i_cv_next = step_int_q12(c->i_cv_q12, d_i_cv_q12);
+
+	int16_t u_cc = clamp_i16((int16_t)(i_cc_next >> 8) + p_cc_q4, 0, (int16_t)CHG_DUTY_Q12_MAX);
+	int16_t u_cv = clamp_i16((int16_t)(i_cv_next >> 8) + p_cv_q4, 0, (int16_t)CHG_DUTY_Q12_MAX);
+
+	bool cc_wins = (u_cc <= u_cv);
+	int16_t u_sel = cc_wins ? u_cc : u_cv;
+	uint8_t sat_flag = 0u;
+	if (u_sel >= (int16_t)CHG_DUTY_Q12_MAX) {
+		u_sel = (int16_t)CHG_DUTY_Q12_MAX;
+		sat_flag = 1u;
+	} else if (u_sel <= 0) {
+		u_sel = 0;
+		sat_flag = 2u;
+	}
+
+	/* Anti-windup & bumpless back-calculation */
+	if (cc_wins) {
+		if (!((sat_flag == 1u && d_i_cc_q12 > 0L) || (sat_flag == 2u && d_i_cc_q12 < 0L))) {
+			c->i_cc_q12 = i_cc_next;
+		}
+		int32_t track = ((int32_t)u_sel - (int32_t)p_cv_q4) << 8;
+		c->i_cv_q12 = step_int_q12(track, 0L);
+	} else {
+		if (!((sat_flag == 1u && d_i_cv_q12 > 0L) || (sat_flag == 2u && d_i_cv_q12 < 0L))) {
+			c->i_cv_q12 = i_cv_next;
+		}
+		int32_t track = ((int32_t)u_sel - (int32_t)p_cc_q4) << 8;
+		c->i_cc_q12 = step_int_q12(track, 0L);
+	}
+
+	/* Saturation / weak-supply LIMITED detection + ratchet-down */
+	update_limiter_saturation(c, now16, sat_flag == 1u && cc_wins, i_bat_ma);
+
+	/* GUI label derivation with >= 300 ms dwell (never gates control) */
+	if (c->state == (uint8_t)CHG_STATE_CC || c->state == (uint8_t)CHG_STATE_CV) {
+		bool want_cv = !cc_wins;
+		bool cur_is_cv = (c->state == (uint8_t)CHG_STATE_CV);
+		if (want_cv != cur_is_cv) {
+			if ((c->flags & CHG_FLAG_DWELL_PENDING) == 0u
+				|| (((c->flags & CHG_FLAG_DWELL_TARGET_CV) != 0u) != want_cv)) {
+				c->flags |= CHG_FLAG_DWELL_PENDING;
+				if (want_cv) {
+					c->flags |= CHG_FLAG_DWELL_TARGET_CV;
+				} else {
+					c->flags &= (uint8_t)~CHG_FLAG_DWELL_TARGET_CV;
+				}
+				c->dwell_start_ms = now16;
+			} else if ((uint16_t)(now16 - c->dwell_start_ms) >= CHG_MODE_DWELL_MS) {
+				c->state = want_cv ? (uint8_t)CHG_STATE_CV : (uint8_t)CHG_STATE_CC;
+				c->flags &= (uint8_t)~CHG_FLAG_DWELL_PENDING;
+			}
+		} else {
+			c->flags &= (uint8_t)~CHG_FLAG_DWELL_PENDING;
+		}
+	}
+
+	/* Termination: CV selected AND I_meas <= max(50 mA, 5% of I_set) for 3 s, after 5 s min run */
+	uint16_t i_cutoff = c->i_set_ma / 20u;
+	if (i_cutoff < CHG_CUTOFF_CURRENT_MA) {
+		i_cutoff = CHG_CUTOFF_CURRENT_MA;
+	}
+	if (!cc_wins
+		&& (c->flags & CHG_FLAG_TERM_ARMED) != 0u
+		&& i_bat_ma <= (int16_t)i_cutoff) {
+		if ((c->flags & CHG_FLAG_CV_TAPER) == 0u) {
+			c->flags |= CHG_FLAG_CV_TAPER;
+			c->taper_start_ms = now16;
+		} else if ((uint16_t)(now16 - c->taper_start_ms) >= CHG_CV_TERMINATION_MS) {
+			c->state = (uint8_t)CHG_STATE_DONE;
+			c->u_out_q4 = 0u;
+			Channel_SetMode(channel, CH_MODE_OFF);
+#if defined(DEBUG_CHG_LOG) || defined(DEBUG_OPENLOOP)
+			chg_dbg_u_cc[channel] = (uint16_t)u_cc;
+			chg_dbg_u_cv[channel] = (uint16_t)u_cv;
+			chg_dbg_sat[channel] = 0u;
+#endif
+			return 0u;
+		}
+	} else {
+		c->flags &= (uint8_t)~CHG_FLAG_CV_TAPER;
+	}
+
+	uint16_t final_q4 = (uint16_t)u_sel;
+	c->u_out_q4 = final_q4;
+#if defined(DEBUG_CHG_LOG) || defined(DEBUG_OPENLOOP)
+	chg_dbg_u_cc[channel] = (uint16_t)u_cc;
+	chg_dbg_u_cv[channel] = (uint16_t)u_cv;
+	chg_dbg_sat[channel] = sat_flag;
+#endif
+	pwm_write_q4(channel, final_q4, false);
+	return (uint8_t)(final_q4 >> 4);
 }
