@@ -88,7 +88,10 @@ void capacity_start(uint8_t channel, uint16_t charge_current_ma)
 	Channel_GetChemistry(channel, &chem);
 	cap_last_dsg_ms[channel] = sys_millis();
 	charging_stop(channel);
-	discharging_start(channel, chem.v_min_cutoff_mv);
+	/* Li-ion must be taken down to CAP_CUTOFF_LIION_MV (2.8 V) for a true capacity figure */
+	uint16_t cutoff_mv = (chem.v_full_mv == CH1_FULL_CHARGE_MV)
+		? CAP_CUTOFF_LIION_MV : chem.v_min_cutoff_mv;
+	discharging_start(channel, cutoff_mv);
 }
 
 void capacity_stop(uint8_t channel)

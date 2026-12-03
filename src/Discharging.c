@@ -130,12 +130,16 @@ bool discharging_control_step(uint8_t channel, uint16_t v_bat_mv)
 	batt_chemistry_t chem;
 	Channel_GetChemistry(channel, &chem);
 	uint16_t cutoff = dsg_cutoff_voltage_mv[channel];
-	if (cutoff == 0u || cutoff < chem.v_min_cutoff_mv) {
+	uint16_t abs_min = (chem.v_min_cutoff_mv > DSG_ABS_MIN_DROP_MV)
+		? (uint16_t)(chem.v_min_cutoff_mv - DSG_ABS_MIN_DROP_MV) : 0u;
+	if (cutoff == 0u) {
 		cutoff = chem.v_min_cutoff_mv;
+	} else if (cutoff < abs_min) {
+		cutoff = abs_min;
 	}
 
 	if (dsg_state[channel] == DSG_STATE_REST_CHECK) {
-		if ((uint32_t)(sys_millis() - dsg_rest_start_ms[channel]) < 300UL) {
+		if ((uint32_t)(sys_millis() - dsg_rest_start_ms[channel]) < DSG_REST_MS) {
 			return true;
 		}
 		if (dsg_hard_floor_hit[channel]
@@ -159,8 +163,9 @@ bool discharging_control_step(uint8_t channel, uint16_t v_bat_mv)
 		return true;
 	}
 
-	uint16_t hard_floor = (chem.v_min_cutoff_mv > 150u)
-		? (uint16_t)(chem.v_min_cutoff_mv - 150u) : 0u;
+	/* Hard floor sits 150 mV below the lower of the chemistry minimum and the requested cutoff */
+	uint16_t floor_base = (cutoff < chem.v_min_cutoff_mv) ? cutoff : chem.v_min_cutoff_mv;
+	uint16_t hard_floor = (floor_base > 150u) ? (uint16_t)(floor_base - 150u) : 0u;
 	if (v_bat_mv < hard_floor) {
 		dsg_hard_floor_hit[channel] = true;
 		dsg_state[channel] = DSG_STATE_REST_CHECK;

@@ -14,6 +14,12 @@ static uint8_t s_soc_start[TOTAL_CHANNELS];
 static float s_chg_mah[TOTAL_CHANNELS];      /* charge delivered this session (mAh) */
 static uint32_t s_last_ms[TOTAL_CHANNELS];   /* timestamp of last integration */
 static bool s_chg_active[TOTAL_CHANNELS];    /* session started, start-SoC latched */
+static mode_owner_t s_last_owner[TOTAL_CHANNELS]; /* last non-NONE owner (owner is NONE once DONE) */
+static bool s_cv_active[TOTAL_CHANNELS];     /* CV taper tracking running */
+static uint16_t s_cv_i0[TOTAL_CHANNELS];     /* peak current seen in CV (mA) */
+static uint8_t s_cv_soc0[TOTAL_CHANNELS];    /* coulomb SoC at CV entry */
+static uint8_t s_soc_prev[TOTAL_CHANNELS];   /* last SoC shown this session (monotonic) */
+static bool s_done_full[TOTAL_CHANNELS];     /* DONE reached after a charge/capacity run -> show 100 */
 
 static charging_state_t s_prev_charge_state[TOTAL_CHANNELS];
 
@@ -63,7 +69,17 @@ void Battery_UpdateSoC(void)
 			continue; /* P06-FIX */
 		}
 
-		uint16_t r_mohm = (ch == 0u) ? R_INT_MOHM_LIION : R_INT_MOHM_LIFEPO4;
+		batt_chemistry_t chem0;
+		Channel_GetChemistry(ch, &chem0);
+		uint16_t r_mohm = (chem0.v_full_mv == CH2_FULL_CHARGE_MV)
+			? R_INT_MOHM_LIFEPO4 : R_INT_MOHM_LIION;
+
+		if (g_channels[ch].owner != MODE_OWNER_NONE) {
+			s_last_owner[ch] = g_channels[ch].owner;
+		}
+		if (g_channels[ch].top_state != STATE_DONE) {
+			s_done_full[ch] = false;
+		}
 		float v_ocv = ((float)g_channels[ch].v_bat_mv * 0.001f)
 			- (((float)g_channels[ch].i_bat_ma * (float)r_mohm) * 1e-6f);
 
@@ -80,8 +96,15 @@ void Battery_UpdateSoC(void)
 		if (g_channels[ch].owner == MODE_OWNER_NONE
 			|| g_channels[ch].top_state == STATE_DONE
 			|| g_channels[ch].owner == MODE_OWNER_STORAGE
-			|| g_channels[ch].owner == MODE_OWNER_DISCHARGE) {
-			soc_display[ch] = soc_ocv; /* P06-FIX */
+			|| g_channels[ch].owner == MODE_OWNER_DISCHARGE
+			|| g_channels[ch].owner == MODE_OWNER_CAPACITY) {
+			if (g_channels[ch].top_state == STATE_DONE
+				&& (s_last_owner[ch] == MODE_OWNER_CHARGE
+					|| s_last_owner[ch] == MODE_OWNER_CAPACITY)) {
+				s_done_full[ch] = true;
+			}
+			soc_display[ch] = (g_channels[ch].top_state == STATE_DONE && s_done_full[ch])
+				? 100u : soc_ocv;
 			s_chg_active[ch] = false; s_chg_mah[ch] = 0.0f;
 			s_prev_charge_state[ch] = chg; /* P06-FIX */
 			continue; /* P06-FIX */
@@ -97,6 +120,8 @@ void Battery_UpdateSoC(void)
 				s_soc_start[ch] = (soc_ocv > 99u) ? 99u : soc_ocv;
 				s_chg_mah[ch] = 0.0f;
 				s_last_ms[ch] = now;
+				s_cv_active[ch] = false;
+				s_soc_prev[ch] = s_soc_start[ch];
 			}
 
 			/* integrate real elapsed time: mA * ms / 3.6e6 = mAh (independent of call rate) */
@@ -123,6 +148,32 @@ void Battery_UpdateSoC(void)
 			if (soc < s_soc_start[ch]) {
 				soc = s_soc_start[ch];
 			}
+
+			/* CV phase: coulomb counting drifts with capacity error, so follow the current
+			 * taper from the SoC at CV entry up to 99 % (100 % is shown at DONE). */
+			if (chg == CHG_STATE_CV && g_channels[ch].i_bat_ma > 5) {
+				uint16_t i_now = (uint16_t)g_channels[ch].i_bat_ma;
+				if (!s_cv_active[ch]) {
+					s_cv_active[ch] = true;
+					s_cv_i0[ch] = i_now;
+					s_cv_soc0[ch] = soc;
+				} else if (i_now > s_cv_i0[ch]) {
+					s_cv_i0[ch] = i_now;
+				}
+				float frac = 1.0f - ((float)i_now / (float)s_cv_i0[ch]);
+				float soc_t = (float)s_cv_soc0[ch] + frac * (99.0f - (float)s_cv_soc0[ch]);
+				if (soc_t > (float)soc) {
+					soc = (soc_t >= 99.0f) ? 99U : (uint8_t)soc_t;
+				}
+			} else if (chg != CHG_STATE_CV) {
+				s_cv_active[ch] = false;
+			}
+
+			/* never step backwards within one charge session */
+			if (soc < s_soc_prev[ch]) {
+				soc = s_soc_prev[ch];
+			}
+			s_soc_prev[ch] = soc;
 			soc_display[ch] = soc; /* P06-FIX */
 		}
 

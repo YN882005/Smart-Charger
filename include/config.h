@@ -329,14 +329,19 @@ extern const uint8_t  CH2_SOC_PERCENT[CH2_SOC_LUT_COUNT] PROGMEM;
 #endif
 
 #define DSG_CUTOFF_STEP_MV     100u
+#define DSG_ABS_MIN_DROP_MV    200u
+#define DSG_REST_MS            300UL
 
 /* Storage deadband: +/-0.02 V, settle 200 ms */
 #define STORAGE_DEADBAND_MV    20u
 #define STORAGE_SETTLE_MS      200u
+#define STORAGE_MAX_PASSES     3u
+#define STORAGE_VERIFY_REST_MS 2000UL
 
 /* Scheduler & Capacity timings */
 #define CAPACITY_OCV_PAUSE_MS  2000u
 #define CAPACITY_EIN_POLL_MS   1000u
+#define CAP_CUTOFF_LIION_MV    2800u
 #define TELEMETRY_PERIOD_MS    50u
 #define CONTROL_PERIOD_MS      20u
 #define DISCHARGE_PERIOD_MS    50u

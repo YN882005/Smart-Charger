@@ -8,7 +8,7 @@
 #include "config.h"
 
 #define ENCODER_BUTTON_DEBOUNCE_MS 25u
-#define ENCODER_DOUBLE_CLICK_MS    400u
+#define ENCODER_DOUBLE_CLICK_MS    300u
 
 static volatile int8_t s_raw_detents = 0;
 static volatile uint8_t s_prev_state = 0u;

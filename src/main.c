@@ -188,10 +188,14 @@ static void channel_complete_mode(uint8_t ch)
 	}
 	Channel_SetMode(ch, CH_MODE_OFF);
 	if (g_channels[ch].top_state == STATE_RUNNING) {
+		mode_owner_t finished_owner = g_channels[ch].owner;
 		g_channels[ch].cycle_elapsed_ms = sys_millis() - g_channels[ch].cycle_start_ms;
 		g_channels[ch].top_state = STATE_DONE;
 		g_channels[ch].owner = MODE_OWNER_NONE;
-		soc_display[ch] = 100u;
+		/* Only a full charge / capacity test ends at 100 %; discharge and storage do not. */
+		if (finished_owner == MODE_OWNER_CHARGE || finished_owner == MODE_OWNER_CAPACITY) {
+			soc_display[ch] = 100u;
+		}
 		Buzzer_PlayComplete();
 	}
 }
@@ -326,9 +330,17 @@ static void refresh_samples(ina233_device_t devices[INA233_CHANNEL_COUNT],
 			if (v_ovp_base < chem.v_full_mv) {
 				v_ovp_base = chem.v_full_mv;
 			}
-			if (charging_owner
+			/* Compensated-target OVP, plus an independent fixed limit that does not trust the
+			 * IR-compensated target: at low current the resistive drop is negligible, so the
+			 * terminal must be within 100 mV of the chemistry's full voltage. */
+			bool ovp_comp = charging_owner
 				&& samples[channel].current_ma >= 10
-				&& samples[channel].bus_voltage_mv > (uint16_t)(v_ovp_base + 150u)) {
+				&& samples[channel].bus_voltage_mv > (uint16_t)(v_ovp_base + 150u);
+			bool ovp_hard = charging_owner
+				&& samples[channel].current_ma >= 10
+				&& samples[channel].current_ma <= 50
+				&& samples[channel].bus_voltage_mv > (uint16_t)(chem.v_full_mv + 100u);
+			if (ovp_comp || ovp_hard) {
 				if (s_ovp_count[channel] < 3u) {
 					s_ovp_count[channel]++;
 				}

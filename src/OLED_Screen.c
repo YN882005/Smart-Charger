@@ -303,8 +303,10 @@ static bool flush_page_chunk(uint8_t page, uint8_t col, uint8_t len)
 
 static uint8_t soc_to_segments(uint8_t soc)
 {
+	/* 5 icon segments: 20/40/60/80/100 %. 100 % (DONE) now lights the 5th segment;
+	 * while charging below 100 % the 5th segment keeps its "charging flow" animation. */
 	uint8_t seg = (uint8_t)((uint16_t)soc * 5u / 100u);
-	if (seg > 4u) seg = 4u;
+	if (seg > 5u) seg = 5u;
 	return seg;
 }
 

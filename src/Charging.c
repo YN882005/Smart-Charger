@@ -29,6 +29,11 @@
 #define CHG_LIMITED_RECOVER_MS   5000u
 #endif
 
+/* Maximum time spent in the CV phase before the charge is declared complete. */
+#ifndef CHG_CV_MAX_MS
+#define CHG_CV_MAX_MS            2700000UL /* 45 min */
+#endif
+
 #define CHG_FLAG_SEEDED          0x01u
 #define CHG_FLAG_LIMITED         0x02u
 #define CHG_FLAG_CV_TAPER        0x04u
@@ -65,6 +70,9 @@ typedef struct {
 	uint16_t sat_min_ma;
 	uint16_t sat_max_ma;
 	uint16_t rec_start_ms;
+	uint32_t cv_start_ms;
+	int16_t  i_filt_ma;
+	uint8_t  cv_timing;
 	uint8_t  rec_armed;
 	uint8_t  probe_ticks_left;
 	uint8_t  state;
@@ -729,7 +737,14 @@ uint8_t charging_control_step(uint8_t channel, uint16_t v_bat_mv, int16_t i_bat_
 		i_target_ma = c->limited_ma;
 	}
 
-	uint16_t v_target_eff = compute_ir_comp_target_mv(c, v_target, i_bat_ma);
+	/* Low-pass the current used for IR compensation (1/4 per 20 ms tick) so measurement
+	 * noise does not modulate the CV setpoint. Probe ticks return earlier and never reach here. */
+	if (c->i_filt_ma <= 0) {
+		c->i_filt_ma = i_bat_ma;
+	} else {
+		c->i_filt_ma = (int16_t)(c->i_filt_ma + div_pow2_sym((int16_t)(i_bat_ma - c->i_filt_ma), 2u));
+	}
+	uint16_t v_target_eff = compute_ir_comp_target_mv(c, v_target, c->i_filt_ma);
 	c->v_target_eff_mv = v_target_eff;
 
 	/* Immediate hardware safety checks */
@@ -877,6 +892,22 @@ uint8_t charging_control_step(uint8_t channel, uint16_t v_bat_mv, int16_t i_bat_
 		} else {
 			c->flags &= (uint8_t)~CHG_FLAG_DWELL_PENDING;
 		}
+	}
+
+	/* CV-phase time limit: a slow taper must not run until the 6 h cycle timeout. */
+	if (!cc_wins && c->state != (uint8_t)CHG_STATE_TRICKLE
+		&& (c->flags & CHG_FLAG_TERM_ARMED) != 0u) {
+		if (c->cv_timing == 0u) {
+			c->cv_timing = 1u;
+			c->cv_start_ms = now;
+		} else if ((uint32_t)(now - c->cv_start_ms) >= CHG_CV_MAX_MS) {
+			c->state = (uint8_t)CHG_STATE_DONE;
+			c->u_out_q4 = 0u;
+			Channel_SetMode(channel, CH_MODE_OFF);
+			return 0u;
+		}
+	} else if (c->state == (uint8_t)CHG_STATE_CC) {
+		c->cv_timing = 0u;
 	}
 
 	/* Termination: CV selected AND I_meas <= max(50 mA, 5% of I_set) for 3 s, after 5 s min run */
