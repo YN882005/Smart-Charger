@@ -23,6 +23,9 @@ uint16_t charging_get_pwm_q4(uint8_t channel); /* Q8.4 equivalent 0..CHG_DUTY_Q1
 uint16_t charging_get_i_ref(uint8_t channel);
 uint16_t charging_get_target_voltage(uint8_t channel); /* P10-SAFETY */
 uint16_t charging_get_effective_target_mv(uint8_t channel);
+uint16_t charging_get_r_path_mohm(uint8_t channel);
+bool charging_get_ui_ocv_mv(uint8_t channel, uint16_t *ocv_mv);
+bool charging_ui_probe_active(uint8_t channel);
 
 /* Control step: call every 20 ms from scheduler. Returns 8-bit equiv PWM (0..PWM_MAX_DUTY). */
 uint8_t charging_control_step(uint8_t channel, uint16_t v_bat_mv, int16_t i_bat_ma);

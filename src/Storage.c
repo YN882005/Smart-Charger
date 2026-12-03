@@ -152,7 +152,7 @@ void storage_advance(uint8_t channel, uint16_t v_bat_mv, int16_t i_bat_ma)
 	case STG_STATE_SUB_DISCHARGE:
 		if ((uint32_t)(now - stg_last_dsg_ms[channel]) >= DISCHARGE_PERIOD_MS) {
 			stg_last_dsg_ms[channel] = now;
-			discharging_control_step(channel, v_bat_mv);
+			discharging_control_step(channel, v_bat_mv, i_bat_ma);
 		}
 		if (discharging_is_done(channel)) {
 			discharging_stop(channel);

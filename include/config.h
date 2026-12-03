@@ -155,10 +155,19 @@
 #define CHG_I_SLEW_MA_PER_TICK 10u   /* <= 500 mA/s on 20 ms tick */
 #define CHG_SOFTSTART_STEP_Q4  256u  /* 16 8-bit counts/tick up to feed-forward below OCV */
 #define CHG_MODE_DWELL_MS      300u
-#define CHG_LIMITED_HOLD_MS    1000u
+#define CHG_LIMITED_HOLD_MS    2000u
 #define CHG_TERM_MIN_RUN_MS    5000u
 #define CHG_OCP_HOLD_MS        100u
+#define CHG_OCP_LIMIT_PCT      130u
+#define CHG_OCP_OFFSET_MA      100u
+#define CHG_HARD_OCP_MAX_MA    2200u
 #define CHG_OVP_CUT_MV         50u
+#define CHG_TERM_VOLTAGE_MARGIN_MV 50u
+/* Periodic UI voltage snapshots reduce load-dependent IR error, but are not
+ * fully relaxed electrochemical OCV measurements. */
+#define UI_OCV_PROBE_INTERVAL_MS  5000u
+#define UI_OCV_PROBE_SETTLE_MS    150u
+#define UI_OCV_PROBE_HOLD_MS      200u
 #define CHG_OCV_PROBE_INTERVAL_MS 3000u
 #define CHG_OCV_PROBE_EARLY_MS    300u
 #define CHG_OCV_PROBE_TICKS       2u    /* 40 ms PWM=0 for > 2x INA233 8.8 ms conversions */
@@ -269,13 +278,13 @@ uint32_t Channel_GetCycleElapsedMs(uint8_t channel);
 /* -------------------------------------------------------------------------
  * Battery Chemistry & Threshold Limits (in millivolts and milliamperes)
  * ------------------------------------------------------------------------- */
-#define BATT_PRESENCE_THRESHOLD_MV 1000u /* < 1.0 V treated as disconnected */
+#define BATT_PRESENCE_THRESHOLD_MV 650u /* < 0.65 V treated as disconnected */
 
 /* CH1 (Li-Ion): Full 4.20V | Storage 3.80V | Cutoff 3.00V | Trickle <2.80V -> 3.00V */
 #define CH1_FULL_CHARGE_MV     4200u
 #define CH1_STORAGE_MV         3800u
 #define CH1_SAFE_CUTOFF_MV     3000u
-#define CH1_DSG_MENU_MAX_MV    4000u
+#define CH1_DSG_MENU_MAX_MV    4100u
 #define CH1_TRICKLE_ENTER_MV   2800u
 #define CH1_TRICKLE_EXIT_MV    3000u
 #define CH1_TRICKLE_CURRENT_MA 100u
@@ -328,9 +337,12 @@ extern const uint8_t  CH2_SOC_PERCENT[CH2_SOC_LUT_COUNT] PROGMEM;
 #define CH4_SOC_PERCENT        CH2_SOC_PERCENT
 #endif
 
-#define DSG_CUTOFF_STEP_MV     100u
-#define DSG_ABS_MIN_DROP_MV    200u
-#define DSG_REST_MS            300UL
+#define DSG_CUTOFF_STEP_MV         100u
+#define DSG_ABS_MIN_DROP_MV        200u
+#define DSG_REST_MS                1000UL
+#define DSG_CUTOFF_CONFIRM_SAMPLES 24u
+#define DSG_HARD_FLOOR_DROP_MV     250u
+
 
 /* Storage deadband: +/-0.02 V, settle 200 ms */
 #define STORAGE_DEADBAND_MV    20u
@@ -339,20 +351,20 @@ extern const uint8_t  CH2_SOC_PERCENT[CH2_SOC_LUT_COUNT] PROGMEM;
 #define STORAGE_VERIFY_REST_MS 2000UL
 
 /* Scheduler & Capacity timings */
-#define CAPACITY_OCV_PAUSE_MS  2000u
+#define CAPACITY_OCV_PAUSE_MS  1000u
 #define CAPACITY_EIN_POLL_MS   1000u
 #define CAP_CUTOFF_LIION_MV    2800u
 #define TELEMETRY_PERIOD_MS    50u
 #define CONTROL_PERIOD_MS      20u
 #define DISCHARGE_PERIOD_MS    50u
-#define GUI_PERIOD_MS          100u
+#define GUI_PERIOD_MS          250u
 #define I2C_FAULT_LIMIT        3u
 
 /* GUI current range */
 #define CHG_CURRENT_MIN_MA     100u
-#define CHG_CURRENT_MAX_MA     1200u
+#define CHG_CURRENT_MAX_MA     1500u
 #define CHG_CURRENT_STEP_MA    100u
-#define CHG_CURRENT_DEFAULT_MA 500u
+#define CHG_CURRENT_DEFAULT_MA 700u
 #define CHG_CUTOFF_CURRENT_MA  50u
 #define CHG_CV_TERMINATION_MS  3000u
 

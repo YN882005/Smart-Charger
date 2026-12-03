@@ -59,6 +59,9 @@ ISR(TIMER2_OVF_vect)
 
 static void tone_start(uint8_t div_n)
 {
+	if (div_n < 2u) {
+		div_n = 2u;
+	}
 	s_tone_counter = 0u;
 	s_tone_n = div_n;
 	s_tone_enabled = true;

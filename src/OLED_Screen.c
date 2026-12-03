@@ -22,7 +22,7 @@
 #define DASH_VOLTAGE_AVG_SAMPLES 4u
 
 /* -------------------------------------------------------------------------
- * PROGMEM 5x7 ASCII Font (subset covering 0-9, A-Z, punctuation)
+ * PROGMEM 5x7 ASCII Font (subset covering 0-9, A-Z, punctuation, and lowercase m)
  * ------------------------------------------------------------------------- */
 static const uint8_t font5x7[][5] PROGMEM = {
 	{0x00, 0x00, 0x00, 0x00, 0x00}, /* 0: space */
@@ -75,7 +75,8 @@ static const uint8_t font5x7[][5] PROGMEM = {
 	{0x20, 0x10, 0x08, 0x04, 0x02}, /* 47: / */
 	{0x14, 0x08, 0x3E, 0x08, 0x14}, /* 48: * */
 	{0x00, 0x00, 0x5F, 0x00, 0x00}, /* 49: ! */
-	{0x02, 0x01, 0x51, 0x09, 0x06}  /* 50: ? */
+	{0x02, 0x01, 0x51, 0x09, 0x06}, /* 50: ? */
+	{0x7C, 0x04, 0x18, 0x04, 0x78}  /* 51: lowercase m */
 };
 
 /* -------------------------------------------------------------------------
@@ -138,7 +139,7 @@ static bool     g_trickle_blink = false;
 static uint32_t g_anim_350ms_timer = 0u;
 static uint8_t  g_chg_flow_step = 0u;
 
-static uint32_t g_anim_500ms_timer = 0u;
+static uint32_t g_anim_800ms_timer = 0u;
 static bool     g_dsg_blink = false;
 
 static uint8_t page_buffer[SSD1306_WIDTH];
@@ -153,7 +154,6 @@ static bool        s_dash_is_disc[2];
 static uint16_t    s_dash_v_mv[2];
 static int16_t     s_dash_i_ma[2];
 static uint8_t     s_dash_soc[2];
-static uint8_t     s_dash_segs[2];
 static PGM_P       s_dash_badge[2];
 static uint16_t    s_dash_voltage_history[INA233_CHANNEL_COUNT][DASH_VOLTAGE_AVG_SAMPLES];
 static uint32_t    s_dash_voltage_sum[INA233_CHANNEL_COUNT];
@@ -162,6 +162,7 @@ static uint8_t     s_dash_voltage_next[INA233_CHANNEL_COUNT];
 
 static uint8_t glyph_index(char character)
 {
+	if (character == 'm') return 51u;
 	if (character >= 'a' && character <= 'z') {
 		character = (char)(character - 'a' + 'A');
 	}
@@ -303,8 +304,8 @@ static bool flush_page_chunk(uint8_t page, uint8_t col, uint8_t len)
 
 static uint8_t soc_to_segments(uint8_t soc)
 {
-	/* 5 icon segments: 20/40/60/80/100 %. 100 % (DONE) now lights the 5th segment;
-	 * while charging below 100 % the 5th segment keeps its "charging flow" animation. */
+	/* 5 icon segments: 20/40/60/80/100 %. The 100 % state is fully segmented,
+	 * while active charge/discharge modes animate only the live tip segment. */
 	uint8_t seg = (uint8_t)((uint16_t)soc * 5u / 100u);
 	if (seg > 5u) seg = 5u;
 	return seg;
@@ -340,11 +341,11 @@ static void set_screen(ui_screen_t next)
 /* -------------------------------------------------------------------------
  * Battery Icon Rendering (20x40 pixels across pages 1..5)
  * ------------------------------------------------------------------------- */
-static void render_battery_icon_page(uint8_t channel, uint8_t page, uint8_t col_start,
-	bool is_disconnected, charging_state_t chg, discharging_state_t dsg, uint8_t seg_count)
+static void render_battery_icon_page(uint8_t page, uint8_t col_start,
+	bool is_disconnected, charging_state_t chg, discharging_state_t dsg, uint8_t soc)
 {
-	(void)channel;
 	uint8_t p_idx = page - 1u; /* 0..4 */
+	uint8_t seg_count = soc_to_segments(soc);
 
 	if (is_disconnected) {
 		/* Render dead/missing broken battery bitmap */
@@ -371,7 +372,11 @@ static void render_battery_icon_page(uint8_t channel, uint8_t page, uint8_t col_
 		for (uint8_t seg_num = 1u; seg_num <= 5u; ++seg_num) {
 			bool fill_bar = false;
 
-			if (chg == CHG_STATE_TRICKLE) {
+			if (chg == CHG_STATE_DONE) {
+				if (seg_num <= seg_count) {
+					fill_bar = true;
+				}
+			} else if (chg == CHG_STATE_TRICKLE) {
 				if (seg_num == 1u && g_trickle_blink) {
 					fill_bar = true;
 				}
@@ -451,9 +456,12 @@ static void prepare_dashboard_snapshot(const bool sample_valid[INA233_CHANNEL_CO
 		g_anim_350ms_timer = now;
 		g_chg_flow_step = (g_chg_flow_step + 1u) % 5u;
 	}
-	if (now - g_anim_500ms_timer >= 500u) {
-		g_anim_500ms_timer = now;
-		g_dsg_blink = !g_dsg_blink;
+	uint32_t dsg_blink_steps = (uint32_t)(now - g_anim_800ms_timer) / 800u;
+	if (dsg_blink_steps > 0u) {
+		g_anim_800ms_timer += dsg_blink_steps * 800u;
+		if ((dsg_blink_steps & 1u) != 0u) {
+			g_dsg_blink = !g_dsg_blink;
+		}
 	}
 
 	for (uint8_t ch = 0u; ch < 2u; ++ch) {
@@ -475,7 +483,6 @@ static void prepare_dashboard_snapshot(const bool sample_valid[INA233_CHANNEL_CO
 		if (g_channels[ch].top_state == STATE_FAULT) {
 			s_dash_is_disc[ch] = false;
 			s_dash_soc[ch] = soc_display[ch];
-			s_dash_segs[ch] = soc_to_segments(s_dash_soc[ch]);
 			switch (g_channels[ch].fault_code) {
 			case FAULT_OVP: s_dash_badge[ch] = PSTR("OVP "); break;
 			case FAULT_OCP: s_dash_badge[ch] = PSTR("OCP "); break;
@@ -488,13 +495,11 @@ static void prepare_dashboard_snapshot(const bool sample_valid[INA233_CHANNEL_CO
 		} else if (!active_power && (g_channels[ch].top_state == STATE_DISCONNECTED || mv < BATT_PRESENCE_THRESHOLD_MV)) {
 			s_dash_is_disc[ch] = true;
 			s_dash_soc[ch] = 0u;
-			s_dash_segs[ch] = 0u;
 			s_dash_badge[ch] = (g_channels[ch].fault_code == FAULT_OPEN)
 				? PSTR("OPEN") : PSTR("DISC");
 		} else {
 			s_dash_is_disc[ch] = false;
 			s_dash_soc[ch] = soc_display[ch];
-			s_dash_segs[ch] = soc_to_segments(s_dash_soc[ch]);
 
 			if (g_channels[ch].top_state == STATE_DONE) {
 				s_dash_badge[ch] = PSTR("DONE");
@@ -532,10 +537,10 @@ static void render_dashboard_page(uint8_t page)
 		draw_text_p_to_page(c2, s_dash_badge[1]);
 	} else if (page >= 1u && page <= 5u) {
 		/* Pages 1..5: Animated Battery Icons (20x40 px) + Live Telemetry */
-		render_battery_icon_page(0u, page, 4u, s_dash_is_disc[0],
-			charging_get_state(0), discharging_get_state(0), s_dash_segs[0]);
-		render_battery_icon_page(1u, page, 68u, s_dash_is_disc[1],
-			charging_get_state(1), discharging_get_state(1), s_dash_segs[1]);
+		render_battery_icon_page(page, 4u, s_dash_is_disc[0],
+			charging_get_state(0), discharging_get_state(0), s_dash_soc[0]);
+		render_battery_icon_page(page, 68u, s_dash_is_disc[1],
+			charging_get_state(1), discharging_get_state(1), s_dash_soc[1]);
 
 		/* Live Voltage/current and SoC text beside icons */
 		if (page == 2u) {
@@ -642,7 +647,7 @@ static void render_menu_page(ui_screen_t scr, uint8_t page)
 			c = draw_u32(c, selected_current_limit[selected_channel], 1u, '0');
 			draw_text_p_to_page(c, PSTR(" mA"));
 		} else if (content_page == 6u) {
-			draw_text_p_to_page(8u, PSTR("(100 .. 1200 mA)"));
+			draw_text_p_to_page(8u, PSTR("(100 .. 1500 mA)"));
 		}
 		break;
 
@@ -698,35 +703,34 @@ static void render_menu_page(ui_screen_t scr, uint8_t page)
 
 	case UI_SCREEN_CAPACITY_RESULT:
 		if (content_page == 0u) {
-			uint8_t c = draw_text_p_to_page(4u, PSTR("CH"));
-			c = draw_u32(c, (uint32_t)(selected_channel + 1u), 1u, '0');
-			draw_text_p_to_page(c, PSTR(" CAPACITY RESULT"));
-		} else if (content_page == 2u) {
 			capacity_state_t cs = capacity_get_state(selected_channel);
-			PGM_P st_str = PSTR("COMPLETE");
-			if (cs == CAP_STATE_STAGE1_DISCHARGE) st_str = PSTR("STAGE 1 DSG");
-			else if (cs == CAP_STATE_STAGE2_CHARGE) st_str = PSTR("STAGE 2 CHG");
 			uint8_t c = draw_text_p_to_page(6u, PSTR("STAGE: "));
-			draw_text_p_to_page(c, st_str);
-		} else if (content_page == 3u) {
+			draw_text_p_to_page(c, (cs == CAP_STATE_STAGE1_DISCHARGE)
+				? PSTR("DSG") : PSTR("CHG"));
+		} else if (content_page == 1u) {
+			char tbuf[12];
+			format_timer_str(tbuf, capacity_get_stage1_elapsed_ms(selected_channel));
+			uint8_t c = draw_text_p_to_page(6u, PSTR("DSG TIME: "));
+			draw_text_part(c, tbuf, 0u, false);
+		} else if (content_page == 2u) {
 			char tbuf[12];
 			format_timer_str(tbuf, capacity_get_stage2_elapsed_ms(selected_channel));
-			uint8_t c = draw_text_p_to_page(6u, PSTR("TIME:  "));
+			uint8_t c = draw_text_p_to_page(6u, PSTR("CHG TIME: "));
 			draw_text_part(c, tbuf, 0u, false);
-		} else if (content_page == 4u) {
+		} else if (content_page == 3u) {
 			uint32_t mwh = capacity_measured_energy_mwh(selected_channel);
 			uint8_t c = draw_text_p_to_page(6u, PSTR("ENERGY: "));
 			c = draw_u32(c, mwh / 1000UL, 1u, '0');
 			c = draw_char_part(c, '.', 0u, false);
 			c = draw_u32(c, (mwh % 1000UL) / 10UL, 2u, '0');
 			draw_text_p_to_page(c, PSTR(" Wh"));
-		} else if (content_page == 5u) {
+		} else if (content_page == 4u) {
 			uint32_t mah = capacity_measured_mah(selected_channel);
-			uint8_t c = draw_text_p_to_page(6u, PSTR("CAP:    "));
+			uint8_t c = draw_text_p_to_page(6u, PSTR("CAPACITY: "));
 			c = draw_u32(c, mah, 1u, '0');
 			draw_text_p_to_page(c, PSTR(" mAh"));
 		} else if (content_page == 7u) {
-			draw_text_p_to_page(36u, PSTR("[ PRESS OK ]"));
+			draw_text_p_to_page(8u, PSTR("PRESS [OK]"));
 		}
 		break;
 

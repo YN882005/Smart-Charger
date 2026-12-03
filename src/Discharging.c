@@ -13,6 +13,11 @@ static uint16_t dsg_cutoff_voltage_mv[ACTIVE_CHANNELS];
 static uint8_t  dsg_below_cutoff_count[ACTIVE_CHANNELS];
 static bool     dsg_hard_floor_hit[ACTIVE_CHANNELS];
 static uint32_t dsg_rest_start_ms[ACTIVE_CHANNELS];
+static uint32_t dsg_last_ui_probe_ms[ACTIVE_CHANNELS];
+static uint32_t dsg_ui_probe_start_ms[ACTIVE_CHANNELS];
+static uint16_t dsg_ui_ocv_mv[ACTIVE_CHANNELS];
+static bool     dsg_ui_probe_active[ACTIVE_CHANNELS];
+static bool     dsg_ui_ocv_valid[ACTIVE_CHANNELS];
 
 void discharging_init(void)
 {
@@ -27,6 +32,11 @@ void discharging_init(void)
 		dsg_below_cutoff_count[ch] = 0u;
 		dsg_hard_floor_hit[ch] = false;
 		dsg_rest_start_ms[ch] = 0u;
+		dsg_last_ui_probe_ms[ch] = 0u;
+		dsg_ui_probe_start_ms[ch] = 0u;
+		dsg_ui_ocv_mv[ch] = 0u;
+		dsg_ui_probe_active[ch] = false;
+		dsg_ui_ocv_valid[ch] = false;
 	}
 }
 
@@ -44,6 +54,11 @@ void discharging_start(uint8_t channel, uint16_t cutoff_voltage_mv)
 	dsg_below_cutoff_count[channel] = 0u;
 	dsg_hard_floor_hit[channel] = false;
 	dsg_rest_start_ms[channel] = 0u;
+	dsg_last_ui_probe_ms[channel] = sys_millis();
+	dsg_ui_probe_start_ms[channel] = 0u;
+	dsg_ui_ocv_mv[channel] = 0u;
+	dsg_ui_probe_active[channel] = false;
+	dsg_ui_ocv_valid[channel] = false;
 	dsg_state[channel] = DSG_STATE_ACTIVE;
 }
 
@@ -58,6 +73,9 @@ void discharging_stop(uint8_t channel)
 	dsg_below_cutoff_count[channel] = 0u;
 	dsg_hard_floor_hit[channel] = false;
 	dsg_rest_start_ms[channel] = 0u;
+	dsg_ui_probe_active[channel] = false;
+	dsg_ui_ocv_valid[channel] = false;
+	dsg_ui_ocv_mv[channel] = 0u;
 }
 
 void discharging_task(void)
@@ -96,6 +114,21 @@ bool discharging_outputs_are_safe(void)
 		&& (PORTC & _BV(DISCHARGE4_BIT)) == 0u;
 }
 
+bool discharging_get_ui_ocv_mv(uint8_t channel, uint16_t *ocv_mv)
+{
+	if (channel >= ACTIVE_CHANNELS || ocv_mv == 0
+		|| !dsg_ui_ocv_valid[channel]) {
+		return false;
+	}
+	*ocv_mv = dsg_ui_ocv_mv[channel];
+	return true;
+}
+
+bool discharging_ui_probe_active(uint8_t channel)
+{
+	return channel < ACTIVE_CHANNELS && dsg_ui_probe_active[channel];
+}
+
 uint16_t discharging_get_cutoff_menu_item(uint8_t channel, uint8_t index)
 {
 	if (channel >= ACTIVE_CHANNELS || index >= DSG_CUTOFF_MAX_ITEMS) {
@@ -120,8 +153,18 @@ uint8_t discharging_get_cutoff_menu_count(void)
 	return DSG_CUTOFF_MAX_ITEMS;
 }
 
+/* Estimate open-circuit voltage from the loaded measurement.
+ * During discharge i_bat_ma < 0, so |i| * R is added back to the terminal voltage. */
+static uint16_t estimate_ocv_mv(uint16_t v_bat_mv, int16_t i_bat_ma, uint16_t r_mohm)
+{
+	int32_t i_abs = (i_bat_ma < 0) ? -(int32_t)i_bat_ma : (int32_t)i_bat_ma;
+	uint32_t ir_uv = (uint32_t)i_abs * (uint32_t)r_mohm; /* uV */
+	uint32_t v = (uint32_t)v_bat_mv + (ir_uv / 1000UL);
+	return (v > 65535UL) ? 65535U : (uint16_t)v;
+}
+
 /* 50 ms discharge control step */
-bool discharging_control_step(uint8_t channel, uint16_t v_bat_mv)
+bool discharging_control_step(uint8_t channel, uint16_t v_bat_mv, int16_t i_bat_ma)
 {
 	if (channel >= ACTIVE_CHANNELS) {
 		return false;
@@ -129,6 +172,8 @@ bool discharging_control_step(uint8_t channel, uint16_t v_bat_mv)
 
 	batt_chemistry_t chem;
 	Channel_GetChemistry(channel, &chem);
+	uint32_t now = sys_millis();
+
 	uint16_t cutoff = dsg_cutoff_voltage_mv[channel];
 	uint16_t abs_min = (chem.v_min_cutoff_mv > DSG_ABS_MIN_DROP_MV)
 		? (uint16_t)(chem.v_min_cutoff_mv - DSG_ABS_MIN_DROP_MV) : 0u;
@@ -138,15 +183,27 @@ bool discharging_control_step(uint8_t channel, uint16_t v_bat_mv)
 		cutoff = abs_min;
 	}
 
+	uint16_t r_mohm = (chem.v_full_mv == CH2_FULL_CHARGE_MV)
+		? R_INT_MOHM_LIFEPO4 : R_INT_MOHM_LIION;
+	uint16_t v_ocv_est = estimate_ocv_mv(v_bat_mv, i_bat_ma, r_mohm);
+
 	if (dsg_state[channel] == DSG_STATE_REST_CHECK) {
-		if ((uint32_t)(sys_millis() - dsg_rest_start_ms[channel]) < DSG_REST_MS) {
+		if ((int32_t)(now - dsg_rest_start_ms[channel])
+			>= (int32_t)UI_OCV_PROBE_SETTLE_MS) {
+			dsg_ui_ocv_mv[channel] = v_bat_mv;
+			dsg_last_ui_probe_ms[channel] = now;
+			dsg_ui_ocv_valid[channel] = true;
+		}
+		if ((int32_t)(now - dsg_rest_start_ms[channel]) < (int32_t)DSG_REST_MS) {
 			return true;
 		}
-		if (dsg_hard_floor_hit[channel]
-			|| v_bat_mv <= cutoff) {
+		/* Rest complete: use the recovered terminal voltage at near-zero current. */
+		if (dsg_hard_floor_hit[channel] || v_bat_mv <= cutoff) {
 			dsg_state[channel] = DSG_STATE_DONE;
 			return false;
 		}
+		/* Cell recovered above cutoff — resume. Reset counters so we discharge
+		 * continuously for another confirmation window before checking again. */
 		dsg_hard_floor_hit[channel] = false;
 		dsg_below_cutoff_count[channel] = 0u;
 		dsg_state[channel] = DSG_STATE_ACTIVE;
@@ -158,37 +215,79 @@ bool discharging_control_step(uint8_t channel, uint16_t v_bat_mv)
 		return false;
 	}
 
+	uint16_t floor_base = (cutoff < chem.v_min_cutoff_mv) ? cutoff : chem.v_min_cutoff_mv;
+	uint16_t hard_floor = (floor_base > DSG_HARD_FLOOR_DROP_MV)
+		? (uint16_t)(floor_base - DSG_HARD_FLOOR_DROP_MV) : 0u;
+
+	if (g_channels[channel].owner == MODE_OWNER_DISCHARGE
+		|| g_channels[channel].owner == MODE_OWNER_STORAGE
+		|| g_channels[channel].owner == MODE_OWNER_CAPACITY) {
+		if (dsg_ui_probe_active[channel]) {
+			Channel_SetMode(channel, CH_MODE_OFF);
+			if ((int32_t)(now - dsg_ui_probe_start_ms[channel])
+				< (int32_t)UI_OCV_PROBE_HOLD_MS) {
+				return true;
+			}
+			dsg_ui_ocv_mv[channel] = v_bat_mv;
+			dsg_ui_ocv_valid[channel] = true;
+			dsg_ui_probe_active[channel] = false;
+			if (v_bat_mv < hard_floor) {
+				dsg_hard_floor_hit[channel] = true;
+				dsg_state[channel] = DSG_STATE_REST_CHECK;
+				dsg_rest_start_ms[channel] = now;
+				dsg_below_cutoff_count[channel] = 0u;
+				return true;
+			}
+			(void)Channel_SetMode(channel, CH_MODE_DISCHARGE);
+			return true;
+		}
+	} else {
+		dsg_ui_probe_active[channel] = false;
+		dsg_last_ui_probe_ms[channel] = now;
+	}
+
 	/* Re-arm only through the shared interlock/dead-time helper. */
 	if (!Channel_SetMode(channel, CH_MODE_DISCHARGE)) {
 		return true;
 	}
 
-	/* Hard floor sits 150 mV below the lower of the chemistry minimum and the requested cutoff */
-	uint16_t floor_base = (cutoff < chem.v_min_cutoff_mv) ? cutoff : chem.v_min_cutoff_mv;
-	uint16_t hard_floor = (floor_base > 150u) ? (uint16_t)(floor_base - 150u) : 0u;
+	/* Hard safety floor (raw loaded voltage): triggers an immediate rest-check
+	 * even if IR compensation thinks we're fine. This catches gross R_int misestimates. */
 	if (v_bat_mv < hard_floor) {
 		dsg_hard_floor_hit[channel] = true;
 		dsg_state[channel] = DSG_STATE_REST_CHECK;
-		dsg_rest_start_ms[channel] = sys_millis();
+		dsg_rest_start_ms[channel] = now;
 		dsg_below_cutoff_count[channel] = 0u;
 		Channel_SetMode(channel, CH_MODE_OFF);
 		return true;
 	}
 
-	/* Confirm a loaded cutoff with a 300 ms unloaded OCV sample. */
-	if (v_bat_mv <= cutoff) {
-		if (dsg_below_cutoff_count[channel] < 3u) {
+	/* Soft cutoff on IR-compensated OCV. Loaded dips of 100–200 mV no longer
+	 * trigger a premature rest cycle — we only stop when the *unloaded* estimate
+	 * reaches cutoff for the 1200 ms confirmation window. */
+	if (v_ocv_est <= cutoff) {
+		if (dsg_below_cutoff_count[channel] < DSG_CUTOFF_CONFIRM_SAMPLES) {
 			dsg_below_cutoff_count[channel]++;
 		}
-		if (dsg_below_cutoff_count[channel] >= 3u) {
+		if (dsg_below_cutoff_count[channel] >= DSG_CUTOFF_CONFIRM_SAMPLES) {
 			Channel_SetMode(channel, CH_MODE_OFF);
 			dsg_state[channel] = DSG_STATE_REST_CHECK;
-			dsg_rest_start_ms[channel] = sys_millis();
+			dsg_rest_start_ms[channel] = now;
 			dsg_hard_floor_hit[channel] = false;
 			return true;
 		}
 	} else {
 		dsg_below_cutoff_count[channel] = 0u;
+	}
+
+	if ((g_channels[channel].owner == MODE_OWNER_DISCHARGE
+			|| g_channels[channel].owner == MODE_OWNER_STORAGE
+			|| g_channels[channel].owner == MODE_OWNER_CAPACITY)
+		&& (uint32_t)(now - dsg_last_ui_probe_ms[channel]) >= UI_OCV_PROBE_INTERVAL_MS) {
+		dsg_ui_probe_start_ms[channel] = now;
+		dsg_last_ui_probe_ms[channel] = now;
+		dsg_ui_probe_active[channel] = true;
+		Channel_SetMode(channel, CH_MODE_OFF);
 	}
 
 	return true;

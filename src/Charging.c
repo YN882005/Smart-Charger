@@ -24,9 +24,9 @@
 #ifndef CHG_R_SEED_DELAY_MS
 #define CHG_R_SEED_DELAY_MS      3000UL
 #endif
-/* A LIMITED current cap is released upward (50 mA steps) after this long without saturation. */
+/* A LIMITED current cap is released upward (100 mA steps) after this long without saturation. */
 #ifndef CHG_LIMITED_RECOVER_MS
-#define CHG_LIMITED_RECOVER_MS   5000u
+#define CHG_LIMITED_RECOVER_MS   3000u
 #endif
 
 /* Maximum time spent in the CV phase before the charge is declared complete. */
@@ -77,6 +77,12 @@ typedef struct {
 	uint8_t  probe_ticks_left;
 	uint8_t  state;
 	uint8_t  flags;
+	uint16_t ui_probe_u_saved_q4;
+	uint16_t ui_ocv_mv;
+	uint32_t last_ui_probe_ms;
+	uint32_t ui_probe_start_ms;
+	bool     ui_probe_active;
+	bool     ui_ocv_valid;
 } ChgCtrl_t;
 
 /* Per-channel hardware mode & dead-time state */
@@ -328,6 +334,7 @@ void charging_start(uint8_t channel, uint16_t current_ma, uint16_t target_voltag
 	c->v_target_mv = target_voltage_mv;
 	c->start_ms = now;
 	c->last_probe_ms = (uint16_t)now;
+	c->last_ui_probe_ms = now;
 
 	batt_chemistry_t chem;
 	Channel_GetChemistry(channel, &chem);
@@ -432,6 +439,29 @@ uint16_t charging_get_effective_target_mv(uint8_t channel)
 		return 0u;
 	}
 	return s_chg[channel].v_target_eff_mv;
+}
+
+uint16_t charging_get_r_path_mohm(uint8_t channel)
+{
+	if (channel >= (uint8_t)ACTIVE_CHANNELS) {
+		return 0u;
+	}
+	return s_chg[channel].r_path_mohm;
+}
+
+bool charging_get_ui_ocv_mv(uint8_t channel, uint16_t *ocv_mv)
+{
+	if (channel >= (uint8_t)ACTIVE_CHANNELS || ocv_mv == 0
+		|| !s_chg[channel].ui_ocv_valid) {
+		return false;
+	}
+	*ocv_mv = s_chg[channel].ui_ocv_mv;
+	return true;
+}
+
+bool charging_ui_probe_active(uint8_t channel)
+{
+	return channel < (uint8_t)ACTIVE_CHANNELS && s_chg[channel].ui_probe_active;
 }
 
 bool charging_is_active(uint8_t channel)
@@ -545,9 +575,11 @@ static void update_limiter_saturation(ChgCtrl_t *c, uint16_t now16,
 	}
 
 	if ((c->flags & CHG_FLAG_LIMITED) == 0u) {
-		uint16_t thresh_90 = (uint16_t)((c->i_ref_ma * 9u) / 10u);
+		/* Wait until measured current is at least 15% below reference before
+		 * treating sustained PWM saturation as a genuine power limit. */
+		uint16_t thresh_85 = (uint16_t)(((uint32_t)c->i_ref_ma * 85u) / 100u);
 		if (saturated_cc && c->i_ref_ma > CHG_CUTOFF_CURRENT_MA
-			&& i_bat_ma < (int16_t)thresh_90) {
+			&& i_bat_ma < (int16_t)thresh_85) {
 			uint16_t cur_ma = (i_bat_ma > 0) ? (uint16_t)i_bat_ma : 0u;
 			if ((c->flags & CHG_FLAG_SAT_ACTIVE) == 0u) {
 				c->flags |= CHG_FLAG_SAT_ACTIVE;
@@ -597,7 +629,7 @@ static void update_limiter_saturation(ChgCtrl_t *c, uint16_t now16,
 				c->rec_armed = 1u;
 				c->rec_start_ms = now16;
 			} else if ((uint16_t)(now16 - c->rec_start_ms) >= CHG_LIMITED_RECOVER_MS) {
-				uint16_t next = (uint16_t)(c->limited_ma + 50u);
+				uint16_t next = (uint16_t)(c->limited_ma + 100u);
 				if (next >= c->i_set_ma) {
 					c->flags &= (uint8_t)~CHG_FLAG_LIMITED;
 					c->i_ref_ma = c->i_set_ma;
@@ -725,6 +757,40 @@ uint8_t charging_control_step(uint8_t channel, uint16_t v_bat_mv, int16_t i_bat_
 		return (uint8_t)(c->u_out_q4 >> 4);
 	}
 
+	if (g_channels[channel].owner == MODE_OWNER_CHARGE
+		|| g_channels[channel].owner == MODE_OWNER_STORAGE
+		|| g_channels[channel].owner == MODE_OWNER_CAPACITY) {
+		/* UI-only sample; defer to the R-path probe above if it is active. */
+		if (c->ui_probe_active) {
+			c->u_out_q4 = 0u;
+			pwm_write_q4(channel, 0u, false);
+			if ((uint32_t)(now - c->ui_probe_start_ms) < UI_OCV_PROBE_HOLD_MS) {
+				return 0u;
+			}
+			c->ui_ocv_mv = v_bat_mv;
+			c->ui_ocv_valid = true;
+			c->ui_probe_active = false;
+			if (v_bat_mv > (uint16_t)(v_target + CHG_OVP_CUT_MV)) {
+				return 0u;
+			}
+			c->u_out_q4 = c->ui_probe_u_saved_q4;
+			pwm_write_q4(channel, c->u_out_q4, false);
+			return (uint8_t)(c->u_out_q4 >> 4);
+		}
+		if ((uint32_t)(now - c->last_ui_probe_ms) >= UI_OCV_PROBE_INTERVAL_MS) {
+			c->ui_probe_u_saved_q4 = c->u_out_q4;
+			c->ui_probe_start_ms = now;
+			c->last_ui_probe_ms = now;
+			c->ui_probe_active = true;
+			c->u_out_q4 = 0u;
+			pwm_write_q4(channel, 0u, false);
+			return 0u;
+		}
+	} else {
+		c->ui_probe_active = false;
+		c->last_ui_probe_ms = now;
+	}
+
 	uint16_t i_target_ma = c->i_set_ma;
 	if (c->state == (uint8_t)CHG_STATE_TRICKLE) {
 		if (i_target_ma > chem.i_trickle_ma) {
@@ -757,7 +823,12 @@ uint8_t charging_control_step(uint8_t channel, uint16_t v_bat_mv, int16_t i_bat_
 	}
 
 	uint16_t i_ocp_base = (c->i_ref_ma > 0u) ? c->i_ref_ma : i_target_ma;
-	int16_t i_ocp_thresh = (int16_t)(((i_ocp_base * 13u) / 10u) + 100u);
+	uint32_t i_ocp_limit = ((uint32_t)i_ocp_base * CHG_OCP_LIMIT_PCT) / 100UL
+		+ CHG_OCP_OFFSET_MA;
+	if (i_ocp_limit > CHG_HARD_OCP_MAX_MA) {
+		i_ocp_limit = CHG_HARD_OCP_MAX_MA;
+	}
+	int16_t i_ocp_thresh = (i_ocp_limit > 32767UL) ? 32767 : (int16_t)i_ocp_limit;
 	if (i_bat_ma > i_ocp_thresh) {
 		if ((c->flags & CHG_FLAG_OCP_ACTIVE) == 0u) {
 			c->flags |= CHG_FLAG_OCP_ACTIVE;
@@ -901,9 +972,7 @@ uint8_t charging_control_step(uint8_t channel, uint16_t v_bat_mv, int16_t i_bat_
 			c->cv_timing = 1u;
 			c->cv_start_ms = now;
 		} else if ((uint32_t)(now - c->cv_start_ms) >= CHG_CV_MAX_MS) {
-			c->state = (uint8_t)CHG_STATE_DONE;
-			c->u_out_q4 = 0u;
-			Channel_SetMode(channel, CH_MODE_OFF);
+			latch_fault_off(channel, FAULT_TIMEOUT);
 			return 0u;
 		}
 	} else if (c->state == (uint8_t)CHG_STATE_CC) {
@@ -915,8 +984,12 @@ uint8_t charging_control_step(uint8_t channel, uint16_t v_bat_mv, int16_t i_bat_
 	if (i_cutoff < CHG_CUTOFF_CURRENT_MA) {
 		i_cutoff = CHG_CUTOFF_CURRENT_MA;
 	}
+	uint16_t termination_voltage_mv = (v_target > CHG_TERM_VOLTAGE_MARGIN_MV)
+		? (uint16_t)(v_target - CHG_TERM_VOLTAGE_MARGIN_MV) : 0u;
 	if (!cc_wins
 		&& (c->flags & CHG_FLAG_TERM_ARMED) != 0u
+		&& v_bat_mv >= termination_voltage_mv
+		&& i_bat_ma >= 0
 		&& i_bat_ma <= (int16_t)i_cutoff) {
 		if ((c->flags & CHG_FLAG_CV_TAPER) == 0u) {
 			c->flags |= CHG_FLAG_CV_TAPER;
