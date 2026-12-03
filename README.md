@@ -45,12 +45,13 @@ The default chemistry thresholds are:
 | CH1 Li-ion | 4.20 V | 3.80 V | 3.00 V | 2.80 V / 3.00 V |
 | CH2 LiFePO4 | 3.65 V | 3.30 V | 2.50 V | 2.30 V / 2.50 V |
 
-The corresponding voltage-to-SoC lookup tables and default capacity estimates
-are configured in `include/config.h`. Defaults are 2500 mAh for Li-ion and
-1500 mAh for LiFePO4; a completed capacity test supplies a measured capacity
-for subsequent charge estimates. SoC is an estimate, not a calibrated fuel
-gauge: cell condition, temperature, actual capacity, load, and voltage
-relaxation affect its accuracy.
+The corresponding voltage-to-SoC lookup tables and nominal capacities are
+configured in `include/config.h`. A completed capacity test reports measured
+capacity. During direct Charge and Discharge modes, the dashboard SoC uses the
+periodic short-rest voltage snapshots described below; the internal
+voltage/coulomb estimator remains separate for capacity learning and other
+modes. SoC is an estimate, not a calibrated fuel gauge. Cell condition,
+temperature, load, and voltage relaxation affect its accuracy.
 
 ## Telemetry and scheduler
 
@@ -86,7 +87,7 @@ default build; enabling them requires reviewing timer ownership and the hardware
 
 ## Charging
 
-Select a current from 100 mA to 1200 mA in 100 mA steps (500 mA default). The
+Select a current from 100 mA to 1500 mA in 100 mA steps (700 mA default). The
 controller uses current and voltage feedback with a soft start and transitions
 through:
 
@@ -100,25 +101,37 @@ through:
    (with optional IR compensation so CC holds until the cell itself reaches
    target). Periodic zero-PWM voltage probes estimate path resistance to reduce
    premature CV transitions caused by wiring and cell resistance. The CV phase
-   has a 45-minute maximum; a slow taper that exceeds it forces completion.
-4. **Limited:** if the converter remains saturated while measured current falls
-   short, the current target is lowered in 50 mA steps (ratchet-down). If the
-   converter later tracks without saturating, the cap is released upward in
-   50 mA steps after 5 seconds.
+   has a 45-minute maximum; if the target voltage and termination current are
+   not reached in time, the channel faults with a timeout instead of reporting
+   a successful charge.
+4. **Limited:** if PWM remains saturated while measured current is below 85% of
+   reference for 2 seconds, the current target is lowered in 50 mA steps
+   (ratchet-down). If the converter later tracks without saturating, the cap is
+   released upward in 100 mA steps after 3 seconds.
 
-Charge completion requires at least 5 seconds of runtime, CV control, and
-measured current at or below `max(50 mA, 5% of the selected current)` for
-3 seconds. On completion the channel is switched off and the UI reports 100%.
-During charging, the displayed SoC combines its starting voltage-table estimate
-with accumulated charging current and configured/measured capacity; voltage,
-capacity, and current-sensor errors affect the result.
+Charge completion requires at least 5 seconds of runtime, CV control,
+measured voltage within 50 mV of the selected target, and non-negative current
+at or below `max(50 mA, 5% of the selected current)` for 3 seconds. On
+completion the channel is switched off and the UI reports 100%.
+During normal Charge and Discharge modes, the power stage pauses for 200 ms
+every 5 seconds to capture a short-rest terminal voltage (not fully relaxed
+electrochemical OCV). Discharge resumption also observes the shared FET dead-time
+interlock and can extend the pause by one 50 ms control tick. In Charge mode the
+dashboard uses that sample for SoC (capped at 99% until completion) and holds
+the pre-pause loaded voltage. In Discharge mode it shows the latest snapshot
+voltage and SoC, with the displayed SoC constrained not to rise during a
+session. The 500 ms current average is held during the probe; the instantaneous
+reading is also held for display.
+Capacity tests and Storage mode skip these UI probes. The pauses do not change
+control references or integrators, though coulomb-based capacity learning can
+under-count the brief zero-current periods.
 
 ## Discharging
 
 Discharge uses the channel's active-high N-MOSFET and fixed resistive load.
 The menu offers 12 circular cutoff choices in 100 mV steps, including
 `Discharge to Max` (the chemistry minimum cutoff). The firmware turns the load
-off at cutoff and checks the relaxed voltage after 300 ms before deciding to
+off at cutoff and checks the relaxed voltage after 1000 ms before deciding to
 finish or resume. A lower hard floor also forces a rest check. Charge and
 discharge outputs use a shared interlock and 6 ms dead time when changing mode.
 
@@ -134,15 +147,17 @@ the band. The relevant charge/discharge completion rules still apply.
 The capacity test is a user-facing two-stage feature:
 
 1. **Stage 1 — Pre-discharge:** discharge to the chemistry's minimum cutoff
-   (Li-ion: 2.80 V; LiFePO4: 2.50 V), then leave the cell unloaded for 2 seconds
+   (Li-ion: 2.80 V; LiFePO4: 2.50 V), then leave the cell unloaded for 1 second
    for OCV relaxation.
 2. **Stage 2 — Charge:** reset the INA233 energy accumulator (`CLEAR_EIN`) and
    cycle timer, then charge at the selected current until normal full-charge
    termination.
 
 The result screen reports stage, elapsed charging time, accumulated energy, and
-measured mAh. Current is integrated for capacity, while the INA233 `READ_EIN`
-accumulator supplies energy samples (polled every 1 s to avoid 24-bit rollover).
+measured mAh. Coulomb counting provides the charge reference; the INA233
+`READ_EIN` accumulator provides an independent energy-derived mAh result, using
+time-averaged bus voltage. EIN is used only when it agrees with coulomb counting
+within 5%; otherwise the coulomb value is reported as the fallback.
 The result screen is available from the dashboard while the capacity result is
 enabled; press the encoder to dismiss a completed result.
 
@@ -180,8 +195,8 @@ current behavior is:
 |---|---|
 | **Watchdog** | The ATmega328P internal watchdog has a 500 ms timeout and is reset each main-loop pass. If the loop stalls, it resets the MCU. It does not independently interrupt battery current; safe behavior through reset depends on the board's gate circuitry and must be verified. |
 | **OVP (charging overvoltage)** | Charge PWM is set to zero when measured voltage exceeds the effective charge target by 50 mV. A latched OVP fault is raised after 3 consecutive samples above the greater of the effective target or chemistry full-charge target by 150 mV, while charging current is at least 10 mA. An independent hard-limit OVP also latches when voltage exceeds chemistry full-charge target by 100 mV at low current (10–50 mA), guarding against IR-compensation overshoot near taper. |
-| **OCP (overcurrent)** | During charging, current above 130% of the current reference plus 100 mA for 100 ms latches OCP. A separate active-cycle guard also latches OCP after 3 consecutive samples above +1450 mA or below -1450 mA. |
-| **UVP / discharge undervoltage** | Discharge stops when voltage is at/below the selected cutoff (never below the chemistry minimum cutoff) for 3 consecutive control samples, then confirms after a 300 ms unloaded rest. A hard floor 150 mV below the chemistry minimum triggers an immediate rest check and finish. This is a discharge cutoff, not a separately latched `FAULT_UVP`; the UVP fault code currently exists in the enum/UI only and is not set by the firmware. |
+| **OCP (overcurrent)** | During charging, current above 130% of the selected/reference current plus 100 mA for 100 ms latches OCP, capped at 2200 mA. A separate active-cycle guard also latches OCP after 3 consecutive samples outside the same ±limit. |
+| **UVP / discharge undervoltage** | Discharge stops when the IR-compensated OCV reaches the selected cutoff for 24 consecutive 50 ms control samples (1200 ms), then confirms after a 1000 ms unloaded rest. A raw-voltage hard floor 250 mV below the chemistry minimum triggers an immediate rest check and finish. This is a discharge cutoff, not a separately latched `FAULT_UVP`; the UVP fault code currently exists in the enum/UI only and is not set by the firmware. |
 
 The firmware also stops or faults an active channel on open/disconnected
 battery conditions, 3 consecutive INA233 telemetry failures, trickle timeout,
