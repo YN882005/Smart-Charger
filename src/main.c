@@ -14,7 +14,6 @@
 #include "OLED_Screen.h"
 #include "Storage.h"
 #include "config.h"
-#include "debug_log.h"
 #include "ina233.h"
 #include "twi.h"
 
@@ -57,32 +56,6 @@ static uint16_t timer0_ticks_now_16(void)
 	}
 	return ticks;
 }
-
-#if defined(DEBUG_CHG_LOG) || defined(DEBUG_OPENLOOP)
-static uint32_t timer0_counts_now(void)
-{
-	uint32_t ticks;
-	uint8_t tcnt;
-
-	ATOMIC_BLOCK(ATOMIC_RESTORESTATE) {
-		ticks = g_timer0_ticks;
-		tcnt = TCNT0;
-		if ((TIFR0 & _BV(OCF0A)) != 0u && tcnt < (uint8_t)TIMER0_OCR0A) {
-			ticks++;
-		}
-	}
-	return (ticks * ((uint32_t)TIMER0_OCR0A + 1UL)) + (uint32_t)tcnt;
-}
-
-static uint32_t timer0_delta_us(uint32_t prev_counts, uint32_t now_counts)
-{
-	uint32_t delta = now_counts - prev_counts;
-	if (delta > 6000000UL) {
-		delta = 6000000UL;
-	}
-	return (delta * 625UL) / 1152UL;
-}
-#endif
 
 /* ---- SoC Lookup Tables & Hardware/Chemistry Descriptor Table (PROGMEM) ---- */
 const uint16_t CH1_SOC_VOLTAGE_MV[CH1_SOC_LUT_COUNT] PROGMEM = CH1_SOC_VOLTAGE_LUT;
@@ -347,8 +320,15 @@ static void refresh_samples(ina233_device_t devices[INA233_CHANNEL_COUNT],
 					&& storage_get_state(channel) == STG_STATE_SUB_CHARGE)
 				|| (g_channels[channel].owner == MODE_OWNER_CAPACITY
 					&& capacity_get_state(channel) == CAP_STATE_STAGE2_CHARGE);
+			uint16_t v_ovp_base = charging_is_active(channel)
+				? charging_get_effective_target_mv(channel)
+				: chem.v_full_mv;
+			if (v_ovp_base < chem.v_full_mv) {
+				v_ovp_base = chem.v_full_mv;
+			}
 			if (charging_owner
-				&& samples[channel].bus_voltage_mv > (uint16_t)(chem.v_full_mv + 150u)) {
+				&& samples[channel].current_ma >= 10
+				&& samples[channel].bus_voltage_mv > (uint16_t)(v_ovp_base + 150u)) {
 				if (s_ovp_count[channel] < 3u) {
 					s_ovp_count[channel]++;
 				}
@@ -381,11 +361,14 @@ static void refresh_samples(ina233_device_t devices[INA233_CHANNEL_COUNT],
 				&& (cs == CHG_STATE_CC || cs == CHG_STATE_LIMITED)
 				&& charging_get_pwm(channel) > 40u
 				&& samples[channel].current_ma < 10;
+			bool ovp_float_open = charging_owner
+				&& samples[channel].bus_voltage_mv > (uint16_t)(v_ovp_base + CHG_OVP_CUT_MV)
+				&& samples[channel].current_ma < 10;
 			bool low_voltage_open =
 				samples[channel].bus_voltage_mv < BATT_PRESENCE_THRESHOLD_MV;
 			if (g_channels[channel].owner != MODE_OWNER_NONE
 				&& elapsed >= 1000UL
-				&& (low_current_open || low_voltage_open)) {
+				&& (low_current_open || ovp_float_open || low_voltage_open)) {
 				if (s_open_count[channel] < 11u) {
 					s_open_count[channel]++;
 				}
@@ -497,9 +480,6 @@ int main(void)
 		while (oled_screen_task()) {}
 	}
 
-	/* Optional UART/ADC debug logger (compiled out in release) */
-	debug_log_init();
-
 	/* P03: queue startup arpeggio immediately before interrupt enable */
 	Buzzer_PlayStartup();
 
@@ -514,9 +494,6 @@ int main(void)
 	uint32_t last_pid_ms = 0u;
 	uint32_t last_gui_ms = 0u;
 	uint16_t prev_pid_ticks = timer0_ticks_now_16();
-#if defined(DEBUG_CHG_LOG) || defined(DEBUG_OPENLOOP)
-	uint32_t prev_pid_counts = timer0_counts_now();
-#endif
 	bool     has_prev_pid = false;
 	uint16_t pid_overrun_count = 0u;
 	(void)pid_overrun_count;
@@ -539,13 +516,6 @@ int main(void)
 			uint16_t now_ticks = timer0_ticks_now_16();
 			uint16_t dt_ticks = (uint16_t)(now_ticks - prev_pid_ticks);
 			prev_pid_ticks = now_ticks;
-#if defined(DEBUG_CHG_LOG) || defined(DEBUG_OPENLOOP)
-			uint32_t now_counts = timer0_counts_now();
-			uint32_t tick_dt_us = has_prev_pid
-				? timer0_delta_us(prev_pid_counts, now_counts)
-				: 20000UL;
-			prev_pid_counts = now_counts;
-#endif
 			bool dt_ok = !has_prev_pid || (dt_ticks >= 288u && dt_ticks <= 480u);
 			has_prev_pid = true;
 			if (!dt_ok && pid_overrun_count < 65535u) {
@@ -602,7 +572,6 @@ int main(void)
 					continue;
 				}
 
-				bool was_charging = charging_is_active(ch);
 				switch (g_channels[ch].owner) {
 				case MODE_OWNER_CHARGE:
 					charging_control_step(ch, v_mv, i_ma);
@@ -642,17 +611,6 @@ int main(void)
 				default:
 					break;
 				}
-
-#if defined(DEBUG_CHG_LOG) || defined(DEBUG_OPENLOOP)
-				if (was_charging || charging_is_active(ch)) {
-					uint16_t sample_age_ms = (uint16_t)(((uint32_t)age_ticks * 10UL) / 192UL);
-					uint16_t vcc_mv = debug_log_read_vcc_mv();
-					debug_log_charging_tick(ch, sys_millis(), i_ma, v_mv,
-						sample_age_ms, tick_dt_us, vcc_mv);
-				}
-#else
-				(void)was_charging;
-#endif
 			}
 		}
 

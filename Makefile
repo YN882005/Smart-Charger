@@ -17,8 +17,7 @@ SOURCES := \
 	src/Encoder.c \
 	src/Buzzer.c \
 	src/Battery.c \
-	src/OLED_Screen.c \
-	src/debug_log.c
+	src/OLED_Screen.c
 
 HEADERS := \
 	include/config.h \
@@ -31,14 +30,13 @@ HEADERS := \
 	include/Encoder.h \
 	include/Buzzer.h \
 	include/Battery.h \
-	include/OLED_Screen.h \
-	include/debug_log.h
+	include/OLED_Screen.h
 
 override CFLAGS += -mmcu=$(MCU) -DF_CPU=$(F_CPU)UL -std=gnu99 -Os \
 	-Wall -Wextra -Werror -Iinclude -ffunction-sections -fdata-sections
 LDFLAGS := -mmcu=$(MCU) -Wl,--gc-sections
 
-.PHONY: all clean size test diagnostic
+.PHONY: all clean size test
 
 all: $(BUILD_DIR)/firmware.hex
 
@@ -51,15 +49,6 @@ $(BUILD_DIR)/firmware.elf: $(SOURCES) $(HEADERS) | $(BUILD_DIR)
 
 $(BUILD_DIR)/firmware.hex: $(BUILD_DIR)/firmware.elf
 	$(AVR_OBJCOPY) -O ihex -R .eeprom $< $@
-
-$(BUILD_DIR)/firmware_diag.elf: $(SOURCES) $(HEADERS) | $(BUILD_DIR)
-	$(AVR_CC) $(CFLAGS) -DCHG_DIAG_DISPLAY $(SOURCES) $(LDFLAGS) -o $@
-	$(AVR_SIZE) $@
-
-$(BUILD_DIR)/firmware_diag.hex: $(BUILD_DIR)/firmware_diag.elf
-	$(AVR_OBJCOPY) -O ihex -R .eeprom $< $@
-
-diagnostic: $(BUILD_DIR)/firmware_diag.hex
 
 size: $(BUILD_DIR)/firmware.elf
 	$(AVR_SIZE) $<

@@ -30,6 +30,12 @@ typedef struct {
 	uint16_t i_ref_ma;
 	uint16_t limited_ma;
 	uint16_t v_target_mv;
+	uint16_t v_target_eff_mv;
+	uint16_t v_ocv_mv;
+	uint16_t r_path_mohm;
+	uint16_t probe_v_loaded_mv;
+	int16_t  probe_i_loaded_ma;
+	uint16_t probe_u_saved_q4;
 	int32_t  i_cc_q12;
 	int32_t  i_cv_q12;
 	uint16_t u_out_q4;
@@ -39,8 +45,10 @@ typedef struct {
 	uint16_t dwell_start_ms;
 	uint16_t sat_start_ms;
 	uint16_t ocp_start_ms;
+	uint16_t last_probe_ms;
 	uint16_t sat_min_ma;
 	uint16_t sat_max_ma;
+	uint8_t  probe_ticks_left;
 	uint8_t  state;
 	uint8_t  flags;
 } ChgCtrl_t;
@@ -52,17 +60,6 @@ static uint32_t ch_deadtime_start_ms[TOTAL_CHANNELS];
 
 static ChgCtrl_t s_chg[ACTIVE_CHANNELS];
 static bool chg_tick_dt_ok = true;
-
-#if defined(DEBUG_CHG_LOG) || defined(DEBUG_OPENLOOP)
-static uint16_t chg_dbg_u_cc[ACTIVE_CHANNELS];
-static uint16_t chg_dbg_u_cv[ACTIVE_CHANNELS];
-static uint8_t  chg_dbg_sat[ACTIVE_CHANNELS];
-#endif
-
-#ifdef DEBUG_OPENLOOP
-static uint16_t chg_ol_ocr8[ACTIVE_CHANNELS];
-static uint32_t chg_ol_step_ms[ACTIVE_CHANNELS];
-#endif
 
 /* 3-bit bit-reversed dither LUT for Timer1 9-bit Fast PWM (28.8 kHz / 8 = 3.6 kHz frame).
  * 57.6 kHz 8-bit + 4-bit dither exceeded the 25% CPU budget (66/256 = 25.8% CPU);
@@ -237,15 +234,6 @@ static void reset_channel_control_state(uint8_t ch)
 		return;
 	}
 	memset(&s_chg[ch], 0, sizeof(ChgCtrl_t));
-#if defined(DEBUG_CHG_LOG) || defined(DEBUG_OPENLOOP)
-	chg_dbg_u_cc[ch] = 0u;
-	chg_dbg_u_cv[ch] = 0u;
-	chg_dbg_sat[ch] = 0u;
-#endif
-#ifdef DEBUG_OPENLOOP
-	chg_ol_ocr8[ch] = 0u;
-	chg_ol_step_ms[ch] = 0u;
-#endif
 }
 
 void charging_init(void)
@@ -313,14 +301,14 @@ void charging_start(uint8_t channel, uint16_t current_ma, uint16_t target_voltag
 	c->i_set_ma = current_ma;
 	c->v_target_mv = target_voltage_mv;
 	c->start_ms = now;
-#ifdef DEBUG_OPENLOOP
-	chg_ol_step_ms[channel] = now;
-#endif
+	c->last_probe_ms = (uint16_t)now;
 
 	batt_chemistry_t chem;
 	Channel_GetChemistry(channel, &chem);
+	c->v_target_eff_mv = (target_voltage_mv != 0u) ? target_voltage_mv : chem.v_full_mv;
 
 	uint16_t v_now_mv = g_channels[channel].sample_valid ? g_channels[channel].v_bat_mv : 0u;
+	c->v_ocv_mv = v_now_mv;
 	if (v_now_mv > 0u && v_now_mv < chem.v_trickle_enter_mv) {
 		c->state = (uint8_t)CHG_STATE_TRICKLE;
 		c->trickle_start_ms = now;
@@ -412,6 +400,14 @@ uint16_t charging_get_target_voltage(uint8_t channel)
 	return s_chg[channel].v_target_mv;
 }
 
+uint16_t charging_get_effective_target_mv(uint8_t channel)
+{
+	if (channel >= (uint8_t)ACTIVE_CHANNELS) {
+		return 0u;
+	}
+	return s_chg[channel].v_target_eff_mv;
+}
+
 bool charging_is_active(uint8_t channel)
 {
 	if (channel >= (uint8_t)ACTIVE_CHANNELS) {
@@ -448,23 +444,6 @@ bool charging_outputs_are_safe(void)
 		&& (TCCR2A & (_BV(COM2A1) | _BV(COM2A0) | _BV(COM2B1) | _BV(COM2B0))) == 0u;
 }
 
-#if defined(DEBUG_CHG_LOG) || defined(DEBUG_OPENLOOP)
-void charging_get_debug(uint8_t channel, charging_debug_t *out)
-{
-	if (out == 0 || channel >= (uint8_t)ACTIVE_CHANNELS) {
-		return;
-	}
-	const ChgCtrl_t *c = &s_chg[channel];
-	out->i_set = c->i_set_ma;
-	out->i_ref = c->i_ref_ma;
-	out->ocr_x16 = c->u_out_q4;
-	out->u_cc = chg_dbg_u_cc[channel];
-	out->u_cv = chg_dbg_u_cv[channel];
-	out->sat = chg_dbg_sat[channel];
-	out->mode = c->state;
-}
-#endif
-
 static int16_t clamp_i16(int16_t v, int16_t lo, int16_t hi)
 {
 	if (v < lo) return lo;
@@ -500,6 +479,24 @@ static uint16_t step_slew_u16(uint16_t cur, uint16_t target, uint16_t step)
 			: target;
 	}
 	return target;
+}
+
+static uint16_t compute_ir_comp_target_mv(const ChgCtrl_t *c, uint16_t v_target, int16_t i_bat_ma)
+{
+	if (c->state == (uint8_t)CHG_STATE_TRICKLE
+		|| c->r_path_mohm == 0u
+		|| i_bat_ma <= 0
+		|| (c->v_ocv_mv != 0u && c->v_ocv_mv >= v_target)) {
+		return v_target;
+	}
+
+	/* 75% (3/4) of measured path resistance preserves negative feedback and smooth CV taper. */
+	uint16_t r_comp_mohm = (uint16_t)(((uint32_t)c->r_path_mohm * 3UL) >> 2);
+	uint32_t v_comp = ((uint32_t)(uint16_t)i_bat_ma * (uint32_t)r_comp_mohm) / 1000UL;
+	if (v_comp > (uint32_t)CHG_IR_COMP_MAX_MV) {
+		v_comp = (uint32_t)CHG_IR_COMP_MAX_MV;
+	}
+	return (uint16_t)(v_target + (uint16_t)v_comp);
 }
 
 static void latch_fault_off(uint8_t channel, uint8_t fault_code)
@@ -621,30 +618,6 @@ uint8_t charging_control_step(uint8_t channel, uint16_t v_bat_mv, int16_t i_bat_
 		c->flags |= CHG_FLAG_TERM_ARMED;
 	}
 
-#ifdef DEBUG_OPENLOOP
-	if (i_bat_ma > 1300 || v_bat_mv > (uint16_t)(v_target + CHG_OVP_CUT_MV)) {
-		latch_fault_off(channel, (i_bat_ma > 1300) ? FAULT_OCP : FAULT_OVP);
-		return 0u;
-	}
-	if ((uint32_t)(now - chg_ol_step_ms[channel]) >= 500UL) {
-		chg_ol_step_ms[channel] = now;
-		chg_ol_ocr8[channel] += 4u;
-	}
-	if (chg_ol_ocr8[channel] > 252u) {
-		Channel_SetMode(channel, CH_MODE_OFF);
-		c->u_out_q4 = 0u;
-		c->state = (uint8_t)CHG_STATE_DONE;
-		return 0u;
-	}
-	uint16_t ol_q4 = (uint16_t)(chg_ol_ocr8[channel] * 16u);
-	c->u_out_q4 = ol_q4;
-	chg_dbg_u_cc[channel] = ol_q4;
-	chg_dbg_u_cv[channel] = ol_q4;
-	chg_dbg_sat[channel] = 0u;
-	pwm_write_q4(channel, ol_q4, true);
-	return (uint8_t)(ol_q4 >> 4);
-#endif
-
 	/* Trickle timeout & exit management */
 	if (c->state == (uint8_t)CHG_STATE_TRICKLE) {
 		if (c->trickle_start_ms != 0u
@@ -656,6 +629,44 @@ uint8_t charging_control_step(uint8_t channel, uint16_t v_bat_mv, int16_t i_bat_
 			c->state = (uint8_t)CHG_STATE_CC;
 			c->trickle_start_ms = 0u;
 		}
+	}
+
+	/* Handle active zero-current OCV / R_path probe window */
+	if (c->probe_ticks_left > 0u) {
+		c->probe_ticks_left--;
+		if (c->probe_ticks_left > 0u) {
+			c->u_out_q4 = 0u;
+			pwm_write_q4(channel, 0u, false);
+			return 0u;
+		}
+		c->v_ocv_mv = v_bat_mv;
+		c->last_probe_ms = now16;
+		if (c->probe_i_loaded_ma >= CHG_OCV_PROBE_MIN_I_MA) {
+			if (c->probe_v_loaded_mv > v_bat_mv) {
+				uint32_t r_meas = ((uint32_t)(c->probe_v_loaded_mv - v_bat_mv) * 1000UL)
+					/ (uint32_t)c->probe_i_loaded_ma;
+				if (r_meas > CHG_R_PATH_MAX_MOHM) {
+					r_meas = CHG_R_PATH_MAX_MOHM;
+				}
+				c->r_path_mohm = (c->r_path_mohm == 0u)
+					? (uint16_t)r_meas
+					: (uint16_t)(((uint32_t)c->r_path_mohm + r_meas) >> 1);
+			} else {
+				c->r_path_mohm >>= 1;
+			}
+		}
+		if (v_bat_mv > (uint16_t)(v_target + CHG_OVP_CUT_MV)) {
+			c->u_out_q4 = 0u;
+			c->i_cv_q12 = 0L;
+			c->i_cc_q12 = 0L;
+			c->r_path_mohm = 0u;
+			c->v_target_eff_mv = v_target;
+			pwm_write_q4(channel, 0u, false);
+			return 0u;
+		}
+		c->u_out_q4 = c->probe_u_saved_q4;
+		pwm_write_q4(channel, c->u_out_q4, false);
+		return (uint8_t)(c->u_out_q4 >> 4);
 	}
 
 	uint16_t i_target_ma = c->i_set_ma;
@@ -670,17 +681,15 @@ uint8_t charging_control_step(uint8_t channel, uint16_t v_bat_mv, int16_t i_bat_
 		i_target_ma = c->limited_ma;
 	}
 
+	uint16_t v_target_eff = compute_ir_comp_target_mv(c, v_target, i_bat_ma);
+	c->v_target_eff_mv = v_target_eff;
+
 	/* Immediate hardware safety checks */
-	if (v_bat_mv > (uint16_t)(v_target + CHG_OVP_CUT_MV)) {
+	if (v_bat_mv > (uint16_t)(v_target_eff + CHG_OVP_CUT_MV)) {
 		c->u_out_q4 = 0u;
 		c->i_cv_q12 = 0L;
 		c->i_cc_q12 = 0L;
 		pwm_write_q4(channel, 0u, false);
-#if defined(DEBUG_CHG_LOG) || defined(DEBUG_OPENLOOP)
-		chg_dbg_u_cc[channel] = 0u;
-		chg_dbg_u_cv[channel] = 0u;
-		chg_dbg_sat[channel] = 2u;
-#endif
 		return 0u;
 	}
 
@@ -716,12 +725,30 @@ uint8_t charging_control_step(uint8_t channel, uint16_t v_bat_mv, int16_t i_bat_
 			}
 			c->u_out_q4 = next_u;
 			pwm_write_q4(channel, next_u, false);
-#if defined(DEBUG_CHG_LOG) || defined(DEBUG_OPENLOOP)
-			chg_dbg_u_cc[channel] = next_u;
-			chg_dbg_u_cv[channel] = next_u;
-			chg_dbg_sat[channel] = 0u;
-#endif
 			return (uint8_t)(next_u >> 4);
+		}
+	}
+
+	/* Trigger periodic or early unloaded OCV probe so path IR drop does not force early CV */
+	if (c->state != (uint8_t)CHG_STATE_TRICKLE
+		&& i_bat_ma >= CHG_OCV_PROBE_MIN_I_MA) {
+		uint16_t dt_probe = (uint16_t)(now16 - c->last_probe_ms);
+		uint16_t probe_thresh = (c->r_path_mohm == 0u)
+			? ((v_target > 100u) ? (uint16_t)(v_target - 100u) : 0u)
+			: ((v_target_eff > 50u) ? (uint16_t)(v_target_eff - 50u) : 0u);
+		uint16_t early_cd = (c->r_path_mohm == 0u) ? CHG_OCV_PROBE_EARLY_MS : 1000u;
+		bool probe_due = dt_probe >= CHG_OCV_PROBE_INTERVAL_MS;
+		bool probe_early = (v_bat_mv >= probe_thresh)
+			&& (c->v_ocv_mv == 0u || c->v_ocv_mv < (uint16_t)(v_target - 50u))
+			&& (dt_probe >= early_cd);
+		if (probe_due || probe_early) {
+			c->probe_v_loaded_mv = v_bat_mv;
+			c->probe_i_loaded_ma = i_bat_ma;
+			c->probe_u_saved_q4 = c->u_out_q4;
+			c->probe_ticks_left = CHG_OCV_PROBE_TICKS;
+			c->u_out_q4 = 0u;
+			pwm_write_q4(channel, 0u, false);
+			return 0u;
 		}
 	}
 
@@ -732,7 +759,7 @@ uint8_t charging_control_step(uint8_t channel, uint16_t v_bat_mv, int16_t i_bat_
 
 	/* Dual-loop PI controllers in Q8.12 / Q8.4 */
 	int16_t e_cc = clamp_i16((int16_t)c->i_ref_ma - i_bat_ma, -1500, 1500);
-	int16_t e_cv = clamp_i16((int16_t)v_target - (int16_t)v_bat_mv, -1000, 1000);
+	int16_t e_cv = clamp_i16((int16_t)v_target_eff - (int16_t)v_bat_mv, -1000, 1000);
 
 	/* Kp_cc = 8/256 = 1/32 (>>5), Kp_cv = 16/256 = 1/16 (>>4) */
 	int16_t p_cc_q4 = div_pow2_sym(e_cc, 5u);
@@ -815,11 +842,6 @@ uint8_t charging_control_step(uint8_t channel, uint16_t v_bat_mv, int16_t i_bat_
 			c->state = (uint8_t)CHG_STATE_DONE;
 			c->u_out_q4 = 0u;
 			Channel_SetMode(channel, CH_MODE_OFF);
-#if defined(DEBUG_CHG_LOG) || defined(DEBUG_OPENLOOP)
-			chg_dbg_u_cc[channel] = (uint16_t)u_cc;
-			chg_dbg_u_cv[channel] = (uint16_t)u_cv;
-			chg_dbg_sat[channel] = 0u;
-#endif
 			return 0u;
 		}
 	} else {
@@ -828,11 +850,6 @@ uint8_t charging_control_step(uint8_t channel, uint16_t v_bat_mv, int16_t i_bat_
 
 	uint16_t final_q4 = (uint16_t)u_sel;
 	c->u_out_q4 = final_q4;
-#if defined(DEBUG_CHG_LOG) || defined(DEBUG_OPENLOOP)
-	chg_dbg_u_cc[channel] = (uint16_t)u_cc;
-	chg_dbg_u_cv[channel] = (uint16_t)u_cv;
-	chg_dbg_sat[channel] = sat_flag;
-#endif
 	pwm_write_q4(channel, final_q4, false);
 	return (uint8_t)(final_q4 >> 4);
 }

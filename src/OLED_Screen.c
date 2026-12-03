@@ -575,35 +575,6 @@ static void render_dashboard_page(uint8_t page)
 			}
 		}
 	} else if (page == 6u || page == 7u) {
-#ifdef CHG_DIAG_DISPLAY
-		for (uint8_t ch = 0u; ch < 2u; ++ch) {
-			char line[12];
-			uint8_t pos = 0u;
-			uint8_t col = (ch == 0u) ? 1u : 65u;
-
-			if (page == 6u) {
-				line[pos++] = 'S';
-				pos = (uint8_t)(pos + fmt_u32(&line[pos], selected_current_limit[ch], 4u, ' '));
-				line[pos++] = 'R';
-				pos = (uint8_t)(pos + fmt_u32(&line[pos], charging_get_i_ref(ch), 4u, ' '));
-			} else {
-				pos = (uint8_t)(pos + fmt_u32(&line[pos], g_channels[ch].v_bat_mv, 4u, '0'));
-				line[pos++] = 'P';
-				pos = (uint8_t)(pos + fmt_u32(&line[pos], charging_get_pwm(ch), 3u, ' '));
-				switch (charging_get_state(ch)) {
-				case CHG_STATE_CC:      line[pos++] = 'C'; line[pos++] = 'C'; break;
-				case CHG_STATE_CV:      line[pos++] = 'C'; line[pos++] = 'V'; break;
-				case CHG_STATE_LIMITED: line[pos++] = 'L'; line[pos++] = 'M'; break;
-				case CHG_STATE_TRICKLE: line[pos++] = 'T'; line[pos++] = 'R'; break;
-				case CHG_STATE_DONE:    line[pos++] = 'D'; line[pos++] = 'N'; break;
-				case CHG_STATE_FAULT:   line[pos++] = 'F'; line[pos++] = 'L'; break;
-				default:                line[pos++] = 'I'; line[pos++] = 'D'; break;
-				}
-			}
-			line[pos] = '\0';
-			draw_text_part(col, line, 0u, false);
-		}
-#else
 		/* Pages 6..7: Cycle Timers shifted three pixels below page 6's start */
 		char t1[12], t2[12];
 		uint8_t t1_len = format_timer_str(t1, Channel_GetCycleElapsedMs(0u));
@@ -613,7 +584,6 @@ static void render_dashboard_page(uint8_t page)
 		bool overflow = (page == 7u);
 		draw_text_part(t1_col, t1, 3u, overflow);
 		draw_text_part(t2_col, t2, 3u, overflow);
-#endif
 	}
 }
 

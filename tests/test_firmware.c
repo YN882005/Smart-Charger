@@ -252,6 +252,67 @@ static void test_charging_state_machine(void)
 	TEST_ASSERT(charging_get_pwm(0) == 0u);
 }
 
+static void test_charging_ir_comp_stays_cc(void)
+{
+	/* Simulate a 3.80 V Li-Ion cell with 400 mOhm path resistance (holder + wires + ESR).
+	 * At 1200 mA, loaded V_bus reaches 4280 mV (> 4200 mV), yet true OCV is 3800 mV.
+	 * The charger must probe OCV/R_path and stay in CC rather than entering CV early. */
+	const uint16_t r_path_mohm = 400u;
+	uint16_t v_ocv_mv = 3800u;
+
+	charging_init();
+	g_sys_millis = 1000u;
+	g_channels[0].sample_valid = true;
+	g_channels[0].v_bat_mv = v_ocv_mv;
+	g_channels[0].i_bat_ma = 0;
+
+	charging_start(0, 1200u, CH1_FULL_CHARGE_MV);
+	g_sys_millis += CHANNEL_DEADTIME_MS;
+
+	int16_t i_meas = 0;
+	for (uint16_t tick = 0u; tick < 200u; ++tick) {
+		g_sys_millis += 20u;
+		uint16_t v_bus = v_ocv_mv;
+		uint16_t pwm_prev = charging_get_pwm_q4(0);
+		if (pwm_prev > 0u) {
+			/* Simple 5V buck model: V_out = (5000 * pwm_q4) / 4096 */
+			int32_t v_out = ((int32_t)5000 * (int32_t)pwm_prev) >> 12;
+			int32_t i_calc = ((v_out - (int32_t)v_ocv_mv) * 1000L) / (int32_t)r_path_mohm;
+			if (i_calc < 0) i_calc = 0;
+			i_meas = (int16_t)i_calc;
+			v_bus = (uint16_t)(v_ocv_mv + (((uint32_t)i_meas * r_path_mohm) / 1000UL));
+		} else {
+			i_meas = 0;
+		}
+		charging_control_step(0, v_bus, i_meas);
+	}
+
+	TEST_ASSERT(charging_get_state(0) == CHG_STATE_CC);
+	TEST_ASSERT(charging_get_i_ref(0) == 1200u);
+	TEST_ASSERT(i_meas >= 1150 && i_meas <= 1250);
+	TEST_ASSERT(charging_get_effective_target_mv(0) > CH1_FULL_CHARGE_MV);
+
+	/* Once true OCV reaches 4195 mV, CV must engage and taper/terminate cleanly. */
+	v_ocv_mv = 4195u;
+	for (uint16_t tick = 0u; tick < 150u; ++tick) {
+		g_sys_millis += 20u;
+		uint16_t pwm_prev = charging_get_pwm_q4(0);
+		uint16_t v_bus = v_ocv_mv;
+		if (pwm_prev > 0u) {
+			int32_t v_out = ((int32_t)5000 * (int32_t)pwm_prev) >> 12;
+			int32_t i_calc = ((v_out - (int32_t)v_ocv_mv) * 1000L) / (int32_t)r_path_mohm;
+			if (i_calc < 0) i_calc = 0;
+			i_meas = (int16_t)i_calc;
+			v_bus = (uint16_t)(v_ocv_mv + (((uint32_t)i_meas * r_path_mohm) / 1000UL));
+		} else {
+			i_meas = 0;
+		}
+		charging_control_step(0, v_bus, i_meas);
+	}
+
+	TEST_ASSERT(charging_get_state(0) == CHG_STATE_CV || charging_is_done(0));
+}
+
 static void test_charging_limiter_qualification(void)
 {
 	charging_init();
@@ -432,6 +493,7 @@ int main(void)
 	test_frequencies();
 	test_chemistry_profiles();
 	test_charging_state_machine();
+	test_charging_ir_comp_stays_cc();
 	test_charging_limiter_qualification();
 	test_discharging_state_machine();
 	test_storage_subsystem();

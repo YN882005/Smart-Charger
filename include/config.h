@@ -142,7 +142,7 @@
  *   At K_v = 1.221: G_v = 0.229 (<= 0.4), Kp_v*K_v = 0.076 (<= 0.2). At 0.30: G_v = 0.056.
  * ------------------------------------------------------------------------- */
 #define CHG_VIN_EST_MV         5000u /* ASSUMPTION: nominal 5 V USB supply */
-#define CHG_VIN_SEED_MV        5300u /* ASSUMPTION: upper-bound Vin for zero-inrush feed-forward */
+#define CHG_VIN_SEED_MV        5400u /* ASSUMPTION: upper-bound Vin for zero-inrush feed-forward */
 #define CHG_R_LOOP_MIN_MOHM    250u  /* ASSUMPTION: worst-case minimum buck+cell loop resistance */
 #define CHG_R_LOOP_NOM_MOHM    490u  /* ASSUMPTION: nominal buck+cell loop resistance */
 #define CHG_CC_KP_Q8           8L
@@ -156,6 +156,12 @@
 #define CHG_TERM_MIN_RUN_MS    5000u
 #define CHG_OCP_HOLD_MS        100u
 #define CHG_OVP_CUT_MV         50u
+#define CHG_OCV_PROBE_INTERVAL_MS 3000u
+#define CHG_OCV_PROBE_EARLY_MS    300u
+#define CHG_OCV_PROBE_TICKS       2u    /* 40 ms PWM=0 for > 2x INA233 8.8 ms conversions */
+#define CHG_OCV_PROBE_MIN_I_MA    150
+#define CHG_R_PATH_MAX_MOHM       1000u
+#define CHG_IR_COMP_MAX_MV        350u
 #define CHG_SAMPLE_MAX_AGE_MS  10u
 #define CHG_DT_MIN_US          15000UL
 #define CHG_DT_MAX_US          25000UL
