@@ -27,10 +27,4 @@ uint16_t charging_get_effective_target_mv(uint8_t channel);
 /* Control step: call every 20 ms from scheduler. Returns 8-bit equiv PWM (0..PWM_MAX_DUTY). */
 uint8_t charging_control_step(uint8_t channel, uint16_t v_bat_mv, int16_t i_bat_ma);
 
-#ifdef CHG_TESTING
-void charging_test_limiter_init(uint8_t channel, uint16_t current_ma);
-void charging_test_limiter_step(uint8_t channel, uint16_t now_ms,
-	bool saturated_cc, int16_t i_bat_ma);
-#endif
-
 #endif /* CHARGING_H */

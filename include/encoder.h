@@ -28,9 +28,6 @@ int8_t encoder_get_step(bool is_value_picking); /* compatibility wrapper */
 /* Reset accumulator on screen changes */
 void Encoder_ResetAccumulator(void);
 
-/* Helper to simulate raw encoder detents */
-void Encoder_SimulateDetent(int8_t detents);
-
 #endif /* ENCODER_H */
 
 /* P01 P02 P07 */

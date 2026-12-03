@@ -4,13 +4,16 @@
 #include "Charging.h"
 #include "Discharging.h"
 #include "ina233.h"
+#include "config.h" /* sys_millis */
 
 uint8_t soc_display[ACTIVE_CHANNELS];
 
 static float s_ocv_filtered[TOTAL_CHANNELS];
 static bool s_ocv_initialized[TOTAL_CHANNELS];
 static uint8_t s_soc_start[TOTAL_CHANNELS];
-static uint32_t charge_ticks[TOTAL_CHANNELS]; /* P06-FIX: raw 50 ms mA samples */
+static float s_chg_mah[TOTAL_CHANNELS];      /* charge delivered this session (mAh) */
+static uint32_t s_last_ms[TOTAL_CHANNELS];   /* timestamp of last integration */
+static bool s_chg_active[TOTAL_CHANNELS];    /* session started, start-SoC latched */
 
 static charging_state_t s_prev_charge_state[TOTAL_CHANNELS];
 
@@ -56,7 +59,7 @@ void Battery_UpdateSoC(void)
 			|| g_channels[ch].top_state == STATE_FAULT
 			|| g_channels[ch].top_state == STATE_DISCONNECTED) {
 			soc_display[ch] = 0u; /* P06-FIX */
-			charge_ticks[ch] = 0UL; /* P06-FIX: reset after disconnect or fault */
+			s_chg_active[ch] = false; s_chg_mah[ch] = 0.0f;
 			continue; /* P06-FIX */
 		}
 
@@ -79,7 +82,7 @@ void Battery_UpdateSoC(void)
 			|| g_channels[ch].owner == MODE_OWNER_STORAGE
 			|| g_channels[ch].owner == MODE_OWNER_DISCHARGE) {
 			soc_display[ch] = soc_ocv; /* P06-FIX */
-			charge_ticks[ch] = 0UL; /* P06-FIX: clean slate outside charge */
+			s_chg_active[ch] = false; s_chg_mah[ch] = 0.0f;
 			s_prev_charge_state[ch] = chg; /* P06-FIX */
 			continue; /* P06-FIX */
 		}
@@ -87,19 +90,23 @@ void Battery_UpdateSoC(void)
 		if (g_channels[ch].owner == MODE_OWNER_CHARGE
 			&& (chg == CHG_STATE_TRICKLE || chg == CHG_STATE_CC
 				|| chg == CHG_STATE_CV || chg == CHG_STATE_LIMITED)) {
-			if (s_prev_charge_state[ch] != CHG_STATE_CC
-				&& s_prev_charge_state[ch] != CHG_STATE_CV) {
-				s_soc_start[ch] = soc_ocv;
-				if (s_soc_start[ch] > 95u) {
-					s_soc_start[ch] = 95u;
-				}
+			uint32_t now = sys_millis();
+			if (!s_chg_active[ch]) {
+				/* latch start SoC ONCE per charge session (not on every state change) */
+				s_chg_active[ch] = true;
+				s_soc_start[ch] = (soc_ocv > 99u) ? 99u : soc_ocv;
+				s_chg_mah[ch] = 0.0f;
+				s_last_ms[ch] = now;
 			}
 
+			/* integrate real elapsed time: mA * ms / 3.6e6 = mAh (independent of call rate) */
+			uint32_t dt_ms = now - s_last_ms[ch];
+			s_last_ms[ch] = now;
 			if (g_channels[ch].i_bat_ma > 5) {
-				charge_ticks[ch] += (uint32_t)g_channels[ch].i_bat_ma; /* P06-FIX/P08 */
+				s_chg_mah[ch] += ((float)g_channels[ch].i_bat_ma * (float)dt_ms) / 3600000.0f;
 			}
 
-			float mAh = (float)charge_ticks[ch] / 72000.0f; /* P06-FIX */
+			float mAh = s_chg_mah[ch];
 			batt_chemistry_t chem;
 			Channel_GetChemistry(ch, &chem);
 			uint16_t cap_mah = (chem.v_full_mv == CH2_FULL_CHARGE_MV)
@@ -110,20 +117,18 @@ void Battery_UpdateSoC(void)
 			}
 
 			float cap = (float)cap_mah; /* P06-FIX */
-			uint8_t soc = s_soc_start[ch]
-				+ (uint8_t)((mAh / cap) * (float)(99U - s_soc_start[ch])); /* P06-FIX */
-			if (soc > 99U) {
-				soc = 99U; /* P06-FIX */
-			}
+			/* delivered charge as % of capacity, added to start SoC */
+			float soc_f = (float)s_soc_start[ch] + (mAh / cap) * 100.0f;
+			uint8_t soc = (soc_f >= 99.0f) ? 99U : (uint8_t)soc_f;
 			if (soc < s_soc_start[ch]) {
-				soc = s_soc_start[ch]; /* P06-FIX */
+				soc = s_soc_start[ch];
 			}
 			soc_display[ch] = soc; /* P06-FIX */
 		}
 
 		if (g_channels[ch].top_state == STATE_DONE) {
 			soc_display[ch] = 100U; /* P06-FIX */
-			charge_ticks[ch] = 0UL; /* P06-FIX: reset immediately on completion */
+			s_chg_active[ch] = false; s_chg_mah[ch] = 0.0f;
 		}
 		s_prev_charge_state[ch] = chg;
 	}

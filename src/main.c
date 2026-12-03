@@ -495,8 +495,6 @@ int main(void)
 	uint32_t last_gui_ms = 0u;
 	uint16_t prev_pid_ticks = timer0_ticks_now_16();
 	bool     has_prev_pid = false;
-	uint16_t pid_overrun_count = 0u;
-	(void)pid_overrun_count;
 
 	for (;;) {
 		uint32_t now = sys_millis();
@@ -518,9 +516,6 @@ int main(void)
 			prev_pid_ticks = now_ticks;
 			bool dt_ok = !has_prev_pid || (dt_ticks >= 288u && dt_ticks <= 480u);
 			has_prev_pid = true;
-			if (!dt_ok && pid_overrun_count < 65535u) {
-				pid_overrun_count++;
-			}
 			charging_set_tick_dt_ok(dt_ok);
 
 			/* Read fresh READ_VBUS + READ_IIN before PID */

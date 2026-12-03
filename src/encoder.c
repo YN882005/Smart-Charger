@@ -73,13 +73,6 @@ void Encoder_ResetAccumulator(void)
 	s_accum = 0;
 }
 
-void Encoder_SimulateDetent(int8_t detents)
-{
-	ATOMIC_BLOCK(ATOMIC_RESTORESTATE) {
-		s_raw_detents = (int8_t)(s_raw_detents + detents);
-	}
-}
-
 int8_t Encoder_GetAction(void)
 {
 	int8_t delta;

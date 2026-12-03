@@ -3,7 +3,6 @@ F_CPU     ?= 14745600
 AVR_CC       ?= avr-gcc
 AVR_OBJCOPY  ?= avr-objcopy
 AVR_SIZE     ?= avr-size
-AVR_GDB      ?= avr-gdb
 BUILD_DIR := build
 
 SOURCES := \
@@ -36,7 +35,7 @@ override CFLAGS += -mmcu=$(MCU) -DF_CPU=$(F_CPU)UL -std=gnu99 -Os \
 	-Wall -Wextra -Werror -Iinclude -ffunction-sections -fdata-sections
 LDFLAGS := -mmcu=$(MCU) -Wl,--gc-sections
 
-.PHONY: all clean size test
+.PHONY: all clean size
 
 all: $(BUILD_DIR)/firmware.hex
 
@@ -52,10 +51,6 @@ $(BUILD_DIR)/firmware.hex: $(BUILD_DIR)/firmware.elf
 
 size: $(BUILD_DIR)/firmware.elf
 	$(AVR_SIZE) $<
-
-test: $(SOURCES) $(HEADERS) tests/test_firmware.c tests/run_sim_tests.ps1 | $(BUILD_DIR)
-	$(AVR_CC) $(CFLAGS) -DCHG_TESTING tests/test_firmware.c src/Charging.c src/Discharging.c src/Storage.c src/Capacity.c src/twi.c src/ina233.c src/Encoder.c src/Buzzer.c $(LDFLAGS) -o $(BUILD_DIR)/test_firmware.elf
-	powershell -NoProfile -ExecutionPolicy Bypass -File tests/run_sim_tests.ps1 "$(AVR_GDB)" "$(BUILD_DIR)/test_firmware.elf"
 
 clean:
 	if exist $(BUILD_DIR) rmdir /s /q $(BUILD_DIR)

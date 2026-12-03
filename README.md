@@ -1,251 +1,206 @@
-# Smart Battery Charger
+# Smart Charger Firmware
 
-Bare-metal firmware for an ATmega328P-PU smart battery charger and discharger
-with capacity analysis. The project uses pure AVR-C, a 14.7456 MHz external
-crystal, four power channels, four INA233 telemetry devices, a 128x64 I2C OLED,
-an HW-040 rotary encoder, and a 2.3 kHz buzzer.
+Bare-metal AVR-C firmware for an ATmega328P-PU battery charger and discharger.
+The default build operates two single-cell channels: CH1 for Li-ion and CH2 for
+LiFePO4. The design also contains pin and chemistry descriptors for CH3 and CH4,
+but those channels are not enabled in the default firmware configuration.
 
-This repository supports **CH1 (Li-ion)** and **CH2 (LiFePO4)** by default.
-CH3 and CH4 provide expansion slot pin mappings and can be configured for a
-different chemistry profile.
+The firmware measures voltage and current with INA233 monitors, controls
+charge/discharge MOSFETs, presents status and menus on an SSD1306 OLED, and
+accepts input from an HW-040 rotary encoder.
 
-## Features
+> **Safety:** This firmware can energize a connected cell. Verify the board,
+> supply, shunt value, gate polarity, component ratings, cell chemistry, and
+> protection hardware before use. The firmware does not measure cell
+> temperature. Do not use it as a substitute for a properly designed and
+> validated battery-management system.
 
-- 57.6 kHz buck PWM control for charging
-- Current-regulated trickle, CC, and CV charging
-- Fixed-resistor discharge control
-- Automatic storage-voltage conditioning
-- Two-stage capacity measurement using INA233 energy accumulation
-- 128x64 OLED dashboard and menu system
-- Dual-sensitivity HW-040 encoder navigation
-- Non-blocking buzzer menu tones and completion melodies
-- Cooperative 1 ms timebase with a zero-blocking main loop
-- Safe GPIO pre-latching on reset and 5 ms charge/discharge dead time
+## Default hardware and configuration
 
-## Default Hardware
-
-| Function | MCU pin | Device |
+| Function | MCU pin/address | Default configuration |
 |---|---|---|
-| TWI SDA / SCL | PC4 / PC5 | SSD1306 OLED and INA233 devices |
-| OLED | I2C 0x3C | 128x64 monochrome display |
-| CH1 charge PWM | PB1 / OC1A | Active-low P-MOSFET switch |
-| CH2 charge PWM | PB2 / OC1B | Active-low P-MOSFET switch |
-| CH3 charge PWM | PB3 / OC2A | Expansion channel |
-| CH4 charge PWM | PD3 / OC2B | Expansion channel |
-| CH1 discharge | PB0 | Active-high N-MOSFET |
-| CH2 discharge | PB5 | Active-high N-MOSFET |
-| CH3 discharge | PB4 | Expansion channel |
-| CH4 discharge | PC0 | Expansion channel |
-| Encoder CLK / DT / switch | PC1 / PC2 / PC3 | HW-040 |
-| INA233 alert | PD5 | Shared active-low open-drain input |
-| Buzzer | PD4 / T0 | 2.3 kHz transducer |
+| TWI SDA / SCL | PC4 / PC5 | INA233 monitors and OLED |
+| OLED | I2C `0x3C` | SSD1306, 128x64 |
+| CH1 monitor | I2C `0x40` | Li-ion, INA233 U6 |
+| CH2 monitor | I2C `0x45` | LiFePO4, INA233 U7 |
+| CH3 / CH4 monitors | I2C `0x41` / `0x44` | Expansion descriptors; inactive by default |
+| CH1 / CH2 charge | PB1 / PB2 | Active-low P-MOSFET gates |
+| CH1 / CH2 discharge | PB0 / PB5 | Active-high N-MOSFET gates |
+| CH3 / CH4 charge | PB3 / PD3 | Expansion PWM pins |
+| CH3 / CH4 discharge | PB4 / PC0 | Expansion gate pins |
+| Rotary encoder | PC1 / PC2 / PC3 | CLK, DT, active-low switch |
+| Shared INA233 alert | PD5 | Active-low input |
+| Buzzer | PD4 | Software-generated tones |
 
-The power input is reverse protected and feeds a buck switch, 100 uH inductor,
-SS24 Schottky diode, and 10 uF output capacitor per channel. Battery current is
-measured across a 33.3 mOhm shunt. The discharge bank is nominally 11.75 ohms
-per channel.
+The documented power stage uses a nominal 5 V input, 33.3 mOhm current shunt,
+100 uH inductor, SS24 diode, and 10 uF output capacitor per channel. The
+discharge load is nominally 11.75 ohms per channel. Confirm these values against
+the assembled hardware; the firmware calibration and limits assume them.
 
-> **Safety:** The output stages can energize batteries or loads. Never enable
-> charge or discharge hardware until the schematic, gate-driver polarity,
-> protection circuits, battery limits, and thermal behavior have been verified.
-> Always ensure that charge and discharge MOSFETs cannot conduct at the same
-> time.
+The default chemistry thresholds are:
 
-## INA233 Channels
+| Chemistry | Full-charge target | Storage target | Minimum discharge cutoff | Trickle entry / exit |
+|---|---:|---:|---:|---:|
+| CH1 Li-ion | 4.20 V | 3.80 V | 3.00 V | 2.80 V / 3.00 V |
+| CH2 LiFePO4 | 3.65 V | 3.30 V | 2.50 V | 2.30 V / 2.50 V |
 
-| Channel | INA233 | Address | Chemistry | Full | Storage | Cutoff | Trickle |
-|---|---|---|---|---|---|---|---|
-| CH1 | U6 | 0x40 | Li-ion | 4.20 V | 3.80 V | 3.00 V | < 2.80 V -> 3.00 V |
-| CH2 | U7 | 0x45 | LiFePO4 | 3.65 V | 3.30 V | 2.50 V | < 2.30 V -> 2.50 V |
-| CH3 | U8 | 0x41 | Configurable | -- | -- | -- | -- |
-| CH4 | U9 | 0x44 | Configurable | -- | -- | -- | -- |
+The corresponding voltage-to-SoC lookup tables and default capacity estimates
+are configured in `include/config.h`. Defaults are 2500 mAh for Li-ion and
+1500 mAh for LiFePO4; a completed capacity test supplies a measured capacity
+for subsequent charge estimates. SoC is an estimate, not a calibrated fuel
+gauge: cell condition, temperature, actual capacity, load, and voltage
+relaxation affect its accuracy.
 
-Each INA233 uses a nominal 33.3 mOhm shunt and a 50 uA current LSB. The TI
-calibration equation gives `0.00512 / (50 uA * 33.3 mOhm) = 3075` (`0x0C03`).
-Firmware writes this value and verifies the calibration-register readback at
-startup. The 1.25 mW power LSB and 1.25 mV bus-voltage LSB follow the INA233
-scaling.
+## Telemetry and scheduler
 
-State of charge is calculated from channel-specific flash-based lookup tables.
-A voltage below 1.0 V with the FETs off is reported as disconnected.
+At startup the firmware pre-latches charge gates OFF and discharge gates OFF,
+initializes the peripherals, and configures the INA233 devices. The INA233
+calibration register is set to `0x0C03` for the nominal 33.3 mOhm shunt and
+verified before a device is considered ready. Bus voltage is scaled at
+1.25 mV/bit and current at 50 uA/bit. Averaged continuous voltage/current
+conversions are configured to reject switching ripple.
+
+The cooperative main loop uses a 1 ms system timebase. It refreshes telemetry
+and runs charge control every 20 ms, updates current averages and SoC every
+50 ms, and refreshes the UI every 100 ms. OLED writes are sent in small
+non-blocking chunks. The TWI bus runs at approximately 388 kHz. The ATmega328P's
+internal 500 ms watchdog is serviced by the main loop and resets the MCU if the
+loop stops servicing it. This is a firmware-reset mechanism, not an independent
+hardware disconnect or battery-protection circuit.
+
+The default CH1/CH2 charge outputs use Timer1 9-bit PWM at 28.8 kHz with
+dithering for finer effective duty resolution; the maximum duty is limited to
+480/512. Timer2 is configured for 8-bit PWM at 57.6 kHz, but its overflow
+interrupt is also used by the buzzer when the default two channels are active.
+CH3/CH4 are therefore expansion mappings, not enabled outputs in the default
+build; enabling them requires reviewing timer ownership and the hardware.
 
 ## Charging
 
-The Timer1 and Timer2 channels provide 57.6 kHz, 8-bit fast PWM from the
-14.7456 MHz clock. PWM duty is clamped to `240` counts (approximately 94%) and
-starts from zero.
+Select a current from 100 mA to 1200 mA in 100 mA steps (500 mA default). The
+controller uses current and voltage feedback with a soft start and transitions
+through:
 
-The charging state machine performs:
+1. **Trickle:** limits current to 100 mA for cells below the chemistry-specific
+   trickle-entry voltage. Charging returns to normal control at the trickle-exit
+   voltage; a 30-minute trickle timeout faults the channel.
+2. **Constant current (CC):** regulates toward the selected current.
+3. **Constant voltage (CV):** regulates at the chemistry full-charge target and
+   tapers current. Periodic zero-PWM voltage probes estimate path resistance
+   to reduce premature CV transitions caused by wiring and cell resistance.
+4. **Limited:** if the controller remains saturated while measured current
+   falls short, it lowers the current target and can ratchet it down further.
 
-1. Trickle charging below the chemistry trickle threshold.
-2. Constant-current regulation toward the configured current limit.
-3. Constant-voltage regulation at the full or storage target.
-4. Charge termination after the current falls below
-   `max(50 mA, 5% of I_set)` for three seconds.
-
-Charge current can be selected in 100 mA steps from 100 mA to 1200 mA.
+Charge completion requires at least 5 seconds of runtime, CV control, and
+measured current at or below `max(50 mA, 5% of the selected current)` for
+3 seconds. On completion the channel is switched off and the UI reports 100%.
+During charging, the displayed SoC combines its starting voltage-table estimate
+with accumulated charging current and configured/measured capacity; voltage,
+capacity, and current-sensor errors affect the result.
 
 ## Discharging
 
-Discharging uses a fixed 11.75 ohm resistive load and an active-high N-MOSFET.
-Before discharge is enabled, charging PWM is set off and at least 5 ms is
-allowed for the transition.
+Discharge uses the channel's active-high N-MOSFET and fixed resistive load.
+The menu offers 12 circular cutoff choices in 100 mV steps, including
+`Discharge to Max` (the chemistry minimum cutoff). The firmware turns the load
+off at cutoff and checks the relaxed voltage after 300 ms before deciding to
+finish or resume. A lower hard floor also forces a rest check. Charge and
+discharge outputs use a shared interlock and 6 ms dead time when changing mode.
 
-The discharge cutoff menu wraps in a circular list. CH1 includes cutoffs from
-3.0 V to 4.0 V; CH2 includes cutoffs from 2.5 V to 3.5 V. The cutoff
-`Discharge to Max` maps to the chemistry minimum.
+## Storage conditioning
 
-## Storage Conditioning
+Storage mode waits 200 ms with both power paths off, then compares the cell
+voltage with the chemistry's storage target. It finishes inside a +/-20 mV
+deadband, charges below the band at the selected current, or discharges above
+the band. The relevant charge/discharge completion rules still apply.
 
-Storage mode measures the cell for 200 ms while both power directions are off.
-It then:
+## Capacity measurement
 
-- Finishes immediately if the voltage is already within +/-20 mV of target.
-- Charges at the selected current if the voltage is too low.
-- Discharges through the resistive load if the voltage is too high.
+The capacity test is a user-facing two-stage feature:
 
-Storage targets are 3.80 V for Li-ion and 3.30 V for LiFePO4.
+1. Discharge to the chemistry's minimum cutoff, then leave the cell unloaded
+   for 2 seconds.
+2. Reset the INA233 energy accumulator and cycle timer, then charge at the
+   selected current until normal full-charge termination.
 
-## Capacity Test
+The result screen reports stage, elapsed charging time, accumulated energy, and
+measured mAh. Current is integrated for capacity, while the INA233 `READ_EIN`
+accumulator supplies energy samples. The result screen is available from the
+dashboard while the capacity result is enabled; press the encoder to dismiss a
+completed result.
 
-A capacity test uses a two-stage sequence:
+## OLED and encoder
 
-1. Discharge to the chemistry minimum cutoff and relax for 2 seconds.
-2. Reset elapsed time and the INA233 `READ_EIN` accumulator, then charge at the
-   selected current until full-charge termination.
+The split dashboard shows CH1 and CH2 status, animated battery icons, voltage
+or charging current, estimated SoC, and cycle time. Status badges include
+`CHG`, `TRK`, `LIM`, `DSG`, `STR`, `CAP`, `IDLE`, `DONE`, and fault/disconnect
+indicators.
 
-The result is calculated from average power, average bus voltage, elapsed
-time, and the accumulated INA233 energy samples. The conditional result screen
-shows channel, stage, elapsed time, energy, and calculated capacity.
+Use the encoder to choose a channel, select **Charge**, **Discharge**,
+**Storage**, **Capacity Test**, or **Stop / Idle**, and adjust the corresponding
+current or cutoff. The switch is debounced for 25 ms. A second press within
+400 ms is recognized as a double press and returns to the dashboard without
+stopping an active operation. Mode settings are held in RAM and reset to
+defaults after a restart.
 
-## OLED and Encoder UI
+## Safety protections and fault handling
 
-### Menu 1: Main dashboard
+These are firmware protections based on INA233 readings; they are not
+independent hardware protection. The firmware pre-latches the charge outputs
+OFF and discharge outputs OFF at startup and enforces a 6 ms interlock dead
+time when changing between charge and discharge. The implemented voltage and
+current behavior is:
 
-The dashboard shows CH1 and CH2 status, chemistry mode badge, animated battery
-icon, voltage, SoC, and cycle timer.
+| Protection | Firmware behavior |
+|---|---|
+| **Watchdog** | The ATmega328P internal watchdog has a 500 ms timeout and is reset each main-loop pass. If the loop stalls, it resets the MCU. It does not independently interrupt battery current; safe behavior through reset depends on the board's gate circuitry and must be verified. |
+| **OVP (charging overvoltage)** | Charge PWM is set to zero when measured voltage exceeds the effective charge target by 50 mV. A latched OVP fault is raised after 3 consecutive samples above the greater of the effective target or chemistry full-charge target by 150 mV, while charging current is at least 10 mA. |
+| **OCP (overcurrent)** | During charging, current above 130% of the current reference plus 100 mA for 100 ms latches OCP. A separate active-cycle guard also latches OCP after 3 consecutive samples above +1450 mA or below -1450 mA. |
+| **UVP / discharge undervoltage** | Discharge stops when voltage is at/below the selected cutoff (never below the chemistry minimum cutoff) for 3 consecutive control samples, then confirms after a 300 ms unloaded rest. A hard floor 150 mV below the chemistry minimum triggers an immediate rest check and finish. This is a discharge cutoff, not a separately latched `FAULT_UVP`; the UVP fault code currently exists in the enum/UI only and is not set by the firmware. |
 
-Badges include `CHG`, `DSG`, `TRK`, `CAP`, `STR`, `IDLE`, and `DONE`.
+The firmware also stops or faults an active channel on open/disconnected
+battery conditions, 3 consecutive INA233 telemetry failures, trickle timeout,
+or cycle timeout. Charge, storage, and discharge cycles time out after 6 hours;
+capacity cycles time out after 10 hours. Latched faults are shown on the
+dashboard and prevent another operation until MCU reset. Find and correct the
+cause before restarting.
 
-### Menu 2: Channel select
+Do not treat these software checks as a substitute for correctly rated fuses,
+independent cell protection, thermal protection, and hardware overvoltage and
+overcurrent cutoffs. Validate the assembled hardware and protection behavior
+before connecting a cell.
 
-Rotate to highlight CH1 or CH2. Press the encoder switch to enter the function
-menu.
-
-### Menu 3: Function menu
-
-- Charge
-- Discharge
-- Storage
-- Capacity Test
-- Stop / Idle
-
-Charge, storage, and capacity test functions use current sub-menus from 100 mA
-to 1200 mA in 100 mA steps. Discharge uses the chemistry-specific wrap-around
-cutoff list.
-
-### Menu 4: Capacity result
-
-The capacity screen is reachable only after capacity-test mode is enabled.
-It displays the measured capacity and remains hidden after `[OK]` is pressed
-and the test is complete.
-
-Navigation requires two physical encoder detents per menu step. Parameter
-sub-menus require one detent per value step. A press is debounced for 25 ms.
-Two presses within 400 ms act as one double press and immediately return the
-UI to Menu 1 without stopping an active cycle.
-
-## Audio Feedback
-
-Every menu transition or selection plays a 400 ms, 2.3 kHz tone.
-
-Completion sequences use:
-
-`C6 1047 Hz / 90 ms -> E6 1319 Hz / 90 ms -> G6 1568 Hz / 90 ms -> C7 2093 Hz / 180 ms`
-
-All buzzer patterns are generated without blocking the charging, discharge,
-telemetry, or storage loops.
-
-## Source Layout
+## Source layout
 
 ```text
-include/
-  config.h
-  twi.h
-  ina233.h
-  Charging.h
-  Discharging.h
-  Storage.h
-  Capacity.h
-  Encoder.h
-  Buzzer.h
-  OLED_Screen.h
-
-src/
-  main.c
-  twi.c
-  ina233.c
-  Charging.c
-  Discharging.c
-  Storage.c
-  Capacity.c
-  Encoder.c
-  Buzzer.c
-  OLED_Screen.c
-
-tests/
-  test_firmware.c
+include/   Configuration and interfaces for battery, control, sensors, UI, and I/O
+src/       AVR firmware implementation and main cooperative scheduler
+toolchain/ Windows AVR-GCC toolchain
+build/     Generated firmware.elf and firmware.hex
 ```
 
-## Build
+## Build and flash
 
-The project includes a Windows AVR-GCC toolchain under `toolchain/`. A normal
-build uses GNU Make and the AVR tools already on `PATH`:
+Install GNU Make and make the AVR-GCC tools available on `PATH`, or pass their
+paths as Make variables. The default target builds `build/firmware.hex` for an
+ATmega328P clocked at 14.7456 MHz:
 
 ```sh
 make
 ```
 
-The default MCU and crystal settings are:
-
-```text
-MCU:   atmega328p
-F_CPU: 14745600 Hz
-```
-
-Build products are:
-
-- `build/firmware.elf`
-- `build/firmware.hex`
-
-To build and run the firmware test target:
-
-```sh
-make test
-```
-
-For troubleshooting, build a display-only diagnostic image:
-
-```sh
-make diagnostic
-```
-
-`build/firmware_diag.hex` shows the selected current (`S`), controller
-reference (`R`), measured battery voltage in mV, PWM command (`P`, 0-240), and
-charge state on the dashboard's bottom rows. Charging protections remain
-enabled; this image replaces the cycle-timer display while active.
-
-To clean generated files:
+To remove generated build outputs:
 
 ```sh
 make clean
 ```
 
-Typical USBasp flash command:
+Example USBasp command:
 
 ```sh
 avrdude -c usbasp -p m328p -U flash:w:build/firmware.hex:i
 ```
 
-Do not change fuses or flash the board unless the fuse settings, clock source,
-programmer, and target hardware have been independently verified.
+Do not flash the board or change fuse settings until the MCU clock source,
+fuses, programmer, board wiring, and target hardware have been independently
+verified.

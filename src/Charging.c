@@ -13,6 +13,22 @@
 #define DISCHARGE_PORTB_MASK \
 	(_BV(DISCHARGE1_BIT) | _BV(DISCHARGE2_BIT) | _BV(DISCHARGE3_BIT))
 
+/* IR compensation: share of the measured loaded-vs-unloaded resistance (cables, connectors,
+ * terminals, shunt/FETs, cell ohmic) that is added to the CV setpoint. 100 = CC holds until
+ * the CELL reaches the target. Lower it (e.g. 75) if the CV taper ever oscillates. */
+#ifndef CHG_IR_COMP_PCT
+#define CHG_IR_COMP_PCT          100UL
+#endif
+/* Measure the path resistance this long after start, so the very first CC->CV decision is
+ * already compensated instead of waiting for the periodic probe. */
+#ifndef CHG_R_SEED_DELAY_MS
+#define CHG_R_SEED_DELAY_MS      3000UL
+#endif
+/* A LIMITED current cap is released upward (50 mA steps) after this long without saturation. */
+#ifndef CHG_LIMITED_RECOVER_MS
+#define CHG_LIMITED_RECOVER_MS   5000u
+#endif
+
 #define CHG_FLAG_SEEDED          0x01u
 #define CHG_FLAG_LIMITED         0x02u
 #define CHG_FLAG_CV_TAPER        0x04u
@@ -48,6 +64,8 @@ typedef struct {
 	uint16_t last_probe_ms;
 	uint16_t sat_min_ma;
 	uint16_t sat_max_ma;
+	uint16_t rec_start_ms;
+	uint8_t  rec_armed;
 	uint8_t  probe_ticks_left;
 	uint8_t  state;
 	uint8_t  flags;
@@ -490,8 +508,10 @@ static uint16_t compute_ir_comp_target_mv(const ChgCtrl_t *c, uint16_t v_target,
 		return v_target;
 	}
 
-	/* 75% (3/4) of measured path resistance preserves negative feedback and smooth CV taper. */
-	uint16_t r_comp_mohm = (uint16_t)(((uint32_t)c->r_path_mohm * 3UL) >> 2);
+	/* Compensate CHG_IR_COMP_PCT % of the measured path resistance. The probe measures
+	 * the ohmic drop only, which is always below the cell's small-signal resistance, so
+	 * 100 % keeps the CV loop stable while CC now runs until the cell itself hits target. */
+	uint16_t r_comp_mohm = (uint16_t)(((uint32_t)c->r_path_mohm * CHG_IR_COMP_PCT) / 100UL);
 	uint32_t v_comp = ((uint32_t)(uint16_t)i_bat_ma * (uint32_t)r_comp_mohm) / 1000UL;
 	if (v_comp > (uint32_t)CHG_IR_COMP_MAX_MV) {
 		v_comp = (uint32_t)CHG_IR_COMP_MAX_MV;
@@ -559,6 +579,34 @@ static void update_limiter_saturation(ChgCtrl_t *c, uint16_t now16,
 		}
 	} else {
 		c->flags &= (uint8_t)~CHG_FLAG_SAT_ACTIVE;
+	}
+
+	/* Release a LIMITED cap upward when the converter is tracking it without saturating,
+	 * so a transient supply sag does not lock the charge current low for the whole session. */
+	if ((c->flags & CHG_FLAG_LIMITED) != 0u) {
+		if (!saturated_cc && i_bat_ma >= (int16_t)(c->limited_ma - 25u)) {
+			if (c->rec_armed == 0u) {
+				c->rec_armed = 1u;
+				c->rec_start_ms = now16;
+			} else if ((uint16_t)(now16 - c->rec_start_ms) >= CHG_LIMITED_RECOVER_MS) {
+				uint16_t next = (uint16_t)(c->limited_ma + 50u);
+				if (next >= c->i_set_ma) {
+					c->flags &= (uint8_t)~CHG_FLAG_LIMITED;
+					c->i_ref_ma = c->i_set_ma;
+					if (c->state == (uint8_t)CHG_STATE_LIMITED) {
+						c->state = (uint8_t)CHG_STATE_CC;
+					}
+				} else {
+					c->limited_ma = next;
+					c->i_ref_ma = next;
+				}
+				c->rec_armed = 0u;
+			}
+		} else {
+			c->rec_armed = 0u;
+		}
+	} else {
+		c->rec_armed = 0u;
 	}
 }
 
@@ -738,10 +786,14 @@ uint8_t charging_control_step(uint8_t channel, uint16_t v_bat_mv, int16_t i_bat_
 			: ((v_target_eff > 50u) ? (uint16_t)(v_target_eff - 50u) : 0u);
 		uint16_t early_cd = (c->r_path_mohm == 0u) ? CHG_OCV_PROBE_EARLY_MS : 1000u;
 		bool probe_due = dt_probe >= CHG_OCV_PROBE_INTERVAL_MS;
+		/* R_path still unknown: measure it early in CC (well before the voltage knee) */
+		bool probe_seed = (c->r_path_mohm == 0u)
+			&& (uint32_t)(now - c->start_ms) >= CHG_R_SEED_DELAY_MS
+			&& dt_probe >= 1000u;
 		bool probe_early = (v_bat_mv >= probe_thresh)
 			&& (c->v_ocv_mv == 0u || c->v_ocv_mv < (uint16_t)(v_target - 50u))
 			&& (dt_probe >= early_cd);
-		if (probe_due || probe_early) {
+		if (probe_due || probe_early || probe_seed) {
 			c->probe_v_loaded_mv = v_bat_mv;
 			c->probe_i_loaded_ma = i_bat_ma;
 			c->probe_u_saved_q4 = c->u_out_q4;

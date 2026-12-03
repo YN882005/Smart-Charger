@@ -118,11 +118,14 @@
 /* Total schematic channels */
 #define TOTAL_CHANNELS         4u
 
-/* PWM safety clamp: max duty ~94% (8-bit equiv 240/256; 9-bit ICR1=511 -> 480/512) */
-#define PWM_MAX_DUTY           240u
+/* PWM safety clamp: max duty ~97.7% (8-bit equiv 250/256; 9-bit ICR1=511 -> 500/512).
+ * Vcell_max(CC) = Vin * D_max - I * R_loop. At 94% / 5 V / 1.2 A / 490 mOhm this was only ~4.10 V,
+ * which is why CC collapsed near 4.06 V. VERIFY with an open-loop sweep + scope (min off-time
+ * 12/512 * 34.7 us = 0.8 us) before trusting this value. */
+#define PWM_MAX_DUTY           250u
 #define CHG_PWM_9BIT_TOP       511u  /* Timer1 Mode 14 ICR1=511 -> 28.800 kHz exact */
-#define CHG_OCR9_MAX           480u  /* ASSUMPTION: ~93.75% top-end duty until open-loop sweep refines it */
-#define CHG_DUTY_Q12_MAX       ((uint16_t)CHG_OCR9_MAX * 8u) /* 3840 = 240 * 16 (Q8.4 equiv) */
+#define CHG_OCR9_MAX           500u  /* ~97.7% top-end duty; confirm by open-loop sweep */
+#define CHG_DUTY_Q12_MAX       ((uint16_t)CHG_OCR9_MAX * 8u) /* 4000 = 250 * 16 (Q8.4 equiv) */
 
 /* -------------------------------------------------------------------------
  * Charging Control Plant Assumptions & PI Gain Derivation (T = 20 ms)
