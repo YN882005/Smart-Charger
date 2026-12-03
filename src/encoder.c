@@ -125,7 +125,7 @@ encoder_event_t encoder_poll(void)
 			s_debouncing = false;
 
 			if (s_debounced_pressed) {
-				/* Debounced press: emit double press if within 400 ms of first release */
+				/* Debounced press: emit double press if within 300 ms of first release */
 				if (s_click_pending
 					&& (uint32_t)(now - s_release_millis) <= ENCODER_DOUBLE_CLICK_MS) {
 					s_click_pending = false;
@@ -146,7 +146,7 @@ encoder_event_t encoder_poll(void)
 		s_debouncing = false;
 	}
 
-	/* Lone press emits EVENT_SINGLE_PRESS after 400 ms */
+	/* Lone press emits EVENT_SINGLE_PRESS after 300 ms */
 	if (ev == ENCODER_EVENT_NONE && s_click_pending
 		&& (uint32_t)(now - s_release_millis) >= ENCODER_DOUBLE_CLICK_MS) {
 		s_click_pending = false;

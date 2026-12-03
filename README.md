@@ -113,18 +113,17 @@ Charge completion requires at least 5 seconds of runtime, CV control,
 measured voltage within 50 mV of the selected target, and non-negative current
 at or below `max(50 mA, 5% of the selected current)` for 3 seconds. On
 completion the channel is switched off and the UI reports 100%.
-During normal Charge and Discharge modes, the power stage pauses for 200 ms
-every 5 seconds to capture a short-rest terminal voltage (not fully relaxed
-electrochemical OCV). Discharge resumption also observes the shared FET dead-time
-interlock and can extend the pause by one 50 ms control tick. In Charge mode the
-dashboard uses that sample for SoC (capped at 99% until completion) and holds
-the pre-pause loaded voltage. In Discharge mode it shows the latest snapshot
-voltage and SoC, with the displayed SoC constrained not to rise during a
-session. The 500 ms current average is held during the probe; the instantaneous
-reading is also held for display.
-Capacity tests and Storage mode skip these UI probes. The pauses do not change
-control references or integrators, though coulomb-based capacity learning can
-under-count the brief zero-current periods.
+During active charge or discharge phases of Charge, Storage, and Capacity Test,
+the power stage pauses for 200 ms every 5 seconds to capture a short-rest
+terminal voltage (not fully relaxed electrochemical OCV). Discharge resumption
+also observes the shared FET dead-time interlock and can extend the pause by one
+50 ms control tick. The dashboard uses charge snapshots for SoC (capped at 99%
+until full completion) and holds the pre-pause loaded voltage. During discharge,
+it shows the latest snapshot voltage and SoC, with displayed SoC constrained
+not to rise during a session. The 500 ms current average and instantaneous
+reading are held for display during each probe. The probes do not alter control
+references or integrators; capacity-test coulomb counting excludes the probe
+windows.
 
 ## Discharging
 
@@ -153,8 +152,9 @@ The capacity test is a user-facing two-stage feature:
    cycle timer, then charge at the selected current until normal full-charge
    termination.
 
-The result screen reports stage, elapsed charging time, accumulated energy, and
-measured mAh. Coulomb counting provides the charge reference; the INA233
+The result screen reports the current stage, discharge and charge elapsed times,
+accumulated energy, and measured mAh. Coulomb counting provides the charge
+reference; the INA233
 `READ_EIN` accumulator provides an independent energy-derived mAh result, using
 time-averaged bus voltage. EIN is used only when it agrees with coulomb counting
 within 5%; otherwise the coulomb value is reported as the fallback.

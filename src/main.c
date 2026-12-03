@@ -122,6 +122,11 @@ void Channel_GetChemistry(uint8_t channel, batt_chemistry_t *out)
 
 /* ---- Global objects ---- */
 static bool s_oled_ready = false;
+static ina233_raw_sample_t s_oled_samples[INA233_CHANNEL_COUNT];
+static int16_t s_oled_current_ma[INA233_CHANNEL_COUNT];
+static int16_t s_last_valid_ma[INA233_CHANNEL_COUNT];
+static uint16_t s_last_valid_v_mv[INA233_CHANNEL_COUNT];
+static bool s_oled_probe_sample[INA233_CHANNEL_COUNT];
 
 /* Unified per-channel owner & state (R10 / Phase 3) */
 ChannelState_t g_channels[ACTIVE_CHANNELS];
@@ -155,9 +160,36 @@ static void channel_latch_fault(uint8_t channel, uint8_t fault_code)
 	g_channels[channel].top_state = STATE_FAULT;
 }
 
+static bool channel_in_ui_charging_phase(uint8_t channel)
+{
+	mode_owner_t owner = g_channels[channel].owner;
+	return owner == MODE_OWNER_CHARGE
+		|| (owner == MODE_OWNER_STORAGE
+			&& storage_get_state(channel) == STG_STATE_SUB_CHARGE)
+		|| (owner == MODE_OWNER_CAPACITY
+			&& capacity_get_state(channel) == CAP_STATE_STAGE2_CHARGE);
+}
+
+static bool channel_in_ui_discharging_phase(uint8_t channel)
+{
+	mode_owner_t owner = g_channels[channel].owner;
+	return owner == MODE_OWNER_DISCHARGE
+		|| (owner == MODE_OWNER_STORAGE
+			&& storage_get_state(channel) == STG_STATE_SUB_DISCHARGE)
+		|| (owner == MODE_OWNER_CAPACITY
+			&& capacity_get_state(channel) == CAP_STATE_STAGE1_DISCHARGE);
+}
+
 static void update_current_average(uint8_t channel, int16_t current_ma)
 {
-	if (!charging_is_active(channel)) {
+	if (s_oled_probe_sample[channel]
+		|| charging_ui_probe_active(channel)
+		|| discharging_ui_probe_active(channel)) {
+		s_oled_probe_sample[channel] = false;
+		return;
+	}
+
+	if (!charging_is_active(channel) && !discharging_is_active(channel)) {
 		i_avg_500ms_ma[channel] = current_ma;
 		s_i_sum_500ms_ma[channel] = 0L;
 		s_i_count_500ms[channel] = 0u;
@@ -252,6 +284,11 @@ void Channel_StartMode(uint8_t channel, mode_owner_t owner, uint16_t current_ma,
 	g_channels[channel].owner = owner;
 	g_channels[channel].top_state = STATE_RUNNING;
 	g_channels[channel].fault_code = FAULT_NONE;
+	if (owner == MODE_OWNER_CHARGE
+		|| owner == MODE_OWNER_STORAGE
+		|| owner == MODE_OWNER_CAPACITY) {
+		g_channels[channel].selected_current_ma = current_ma;
+	}
 	s_ovp_count[channel] = 0u;
 	s_ocp_count[channel] = 0u;
 	s_open_count[channel] = 0u;
@@ -303,6 +340,43 @@ static void refresh_samples(ina233_device_t devices[INA233_CHANNEL_COUNT],
 			g_channels[channel].i2c_fail_count = 0u;
 			g_channels[channel].v_bat_mv = samples[channel].bus_voltage_mv;
 			g_channels[channel].i_bat_ma = samples[channel].current_ma;
+			bool ui_charging_phase = channel_in_ui_charging_phase(channel);
+			bool ui_discharging_phase = channel_in_ui_discharging_phase(channel);
+			bool in_probe = charging_ui_probe_active(channel)
+				|| discharging_ui_probe_active(channel);
+			uint16_t ui_ocv_mv;
+
+			s_oled_samples[channel] = samples[channel];
+			s_oled_probe_sample[channel] =
+				s_oled_probe_sample[channel] || in_probe;
+			if (in_probe) {
+				s_oled_samples[channel].current_ma = s_last_valid_ma[channel];
+			} else {
+				s_last_valid_ma[channel] = samples[channel].current_ma;
+			}
+			s_oled_current_ma[channel] = i_avg_500ms_ma[channel];
+
+			if (ui_discharging_phase) {
+				if (discharging_get_ui_ocv_mv(channel, &ui_ocv_mv)) {
+					s_oled_samples[channel].bus_voltage_mv = ui_ocv_mv;
+					s_last_valid_v_mv[channel] = ui_ocv_mv;
+				} else if (in_probe) {
+					s_oled_samples[channel].bus_voltage_mv =
+						s_last_valid_v_mv[channel];
+				} else {
+					s_last_valid_v_mv[channel] = samples[channel].bus_voltage_mv;
+				}
+			} else if (ui_charging_phase) {
+				if (in_probe) {
+					s_oled_samples[channel].bus_voltage_mv =
+						s_last_valid_v_mv[channel];
+				} else {
+					s_last_valid_v_mv[channel] = samples[channel].bus_voltage_mv;
+				}
+			} else {
+				s_last_valid_v_mv[channel] = samples[channel].bus_voltage_mv;
+			}
+
 			uint8_t channel_mask = (uint8_t)(1u << channel);
 			bool present = samples[channel].bus_voltage_mv >= BATT_PRESENCE_THRESHOLD_MV;
 			if ((s_presence_known_mask & channel_mask) != 0u
@@ -348,9 +422,21 @@ static void refresh_samples(ina233_device_t devices[INA233_CHANNEL_COUNT],
 				s_ovp_count[channel] = 0u;
 			}
 
+			uint16_t ocp_base_ma = g_channels[channel].selected_current_ma;
+			bool current_limited_mode = g_channels[channel].owner == MODE_OWNER_CHARGE
+				|| g_channels[channel].owner == MODE_OWNER_STORAGE
+				|| g_channels[channel].owner == MODE_OWNER_CAPACITY;
+			if (ocp_base_ma == 0u || !current_limited_mode) {
+				ocp_base_ma = CHG_CURRENT_MAX_MA;
+			}
+			uint32_t ocp_limit = ((uint32_t)ocp_base_ma * CHG_OCP_LIMIT_PCT) / 100UL
+				+ CHG_OCP_OFFSET_MA;
+			if (ocp_limit > CHG_HARD_OCP_MAX_MA) {
+				ocp_limit = CHG_HARD_OCP_MAX_MA;
+			}
 			if (g_channels[channel].owner != MODE_OWNER_NONE
-				&& (samples[channel].current_ma > 1450
-					|| samples[channel].current_ma < -1450)) {
+				&& ((int32_t)samples[channel].current_ma > (int32_t)ocp_limit
+					|| -(int32_t)samples[channel].current_ma > (int32_t)ocp_limit)) {
 				if (s_ocp_count[channel] < 3u) {
 					s_ocp_count[channel]++;
 				}
@@ -591,7 +677,7 @@ int main(void)
 				case MODE_OWNER_DISCHARGE:
 					if ((uint32_t)(now - g_channels[ch].last_dsg_step_ms) >= DISCHARGE_PERIOD_MS) {
 						g_channels[ch].last_dsg_step_ms = now;
-						discharging_control_step(ch, v_mv);
+						discharging_control_step(ch, v_mv, i_ma);
 					}
 					if (discharging_is_done(ch)) {
 						discharging_stop(ch);
@@ -651,7 +737,7 @@ int main(void)
 			last_gui_ms = now;
 			bool alert_active = (INA233_ALERT_PIN & _BV(INA233_ALERT_BIT)) == 0u;
 			if (s_oled_ready) {
-				oled_screen_render(sample_valid, samples, i_avg_500ms_ma,
+				oled_screen_render(sample_valid, s_oled_samples, s_oled_current_ma,
 					alert_active);
 			}
 		}
