@@ -62,9 +62,9 @@ verified before a device is considered ready. Bus voltage is scaled at
 1.25 mV/bit and current at 50 uA/bit. Averaged continuous voltage/current
 conversions are configured to reject switching ripple.
 
-The cooperative main loop uses a 1 ms system timebase. It refreshes telemetry
-and runs charge control every 20 ms, updates current averages and SoC every
-50 ms, and refreshes the UI every 100 ms. OLED writes are sent in small
+The cooperative main loop uses a 1 ms system timebase. It refreshes INA233
+samples and runs control tasks every 20 ms, updates current averages and SoC
+every 50 ms, and renders the UI every 250 ms. OLED writes are sent in small
 non-blocking chunks. The TWI bus runs at approximately 388 kHz. The ATmega328P's
 internal 500 ms watchdog is serviced by the main loop and resets the MCU if the
 loop stops servicing it. This is a firmware-reset mechanism, not an independent

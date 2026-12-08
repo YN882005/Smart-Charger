@@ -11,24 +11,22 @@ uint8_t soc_display[ACTIVE_CHANNELS];
 
 static float s_ocv_filtered[TOTAL_CHANNELS];
 static bool s_ocv_initialized[TOTAL_CHANNELS];
+static uint16_t s_display_ocv_mv[TOTAL_CHANNELS];
 
 static uint8_t s_soc_start[TOTAL_CHANNELS];
 static float s_chg_mah[TOTAL_CHANNELS];
 static uint32_t s_last_chg_ms[TOTAL_CHANNELS];
 static bool s_chg_active[TOTAL_CHANNELS];
-static mode_owner_t s_last_owner[TOTAL_CHANNELS];
 static bool s_cv_active[TOTAL_CHANNELS];
 static uint16_t s_cv_i0[TOTAL_CHANNELS];
 static float s_cv_soc0[TOTAL_CHANNELS];
 static uint8_t s_soc_prev[TOTAL_CHANNELS];
-static bool s_done_full[TOTAL_CHANNELS];
 
 static uint8_t s_dsg_start[TOTAL_CHANNELS];
 static float s_dsg_mah[TOTAL_CHANNELS];
 static uint32_t s_last_dsg_ms[TOTAL_CHANNELS];
 static bool s_dsg_active[TOTAL_CHANNELS];
 static uint8_t s_dsg_soc_prev[TOTAL_CHANNELS];
-static uint8_t s_dsg_display_prev[TOTAL_CHANNELS];
 
 static uint16_t s_learned_cap_mah[TOTAL_CHANNELS];
 static bool s_learned_cap_valid[TOTAL_CHANNELS];
@@ -36,13 +34,11 @@ static bool s_learned_cap_valid[TOTAL_CHANNELS];
 #define CAP_MIN_PLAUSIBLE_MAH 10u
 #define CAP_MAX_PLAUSIBLE_MAH 20000u
 
-static uint8_t soc_from_ocv(uint8_t channel, float v_ocv_v)
+static uint8_t soc_from_ocv_mv(uint8_t channel, uint16_t v_mv)
 {
 	batt_chemistry_t chem;
-	uint16_t v_mv;
 
 	Channel_GetChemistry(channel, &chem);
-	v_mv = (v_ocv_v > 0.0f) ? (uint16_t)(v_ocv_v * 1000.0f) : 0u;
 
 	uint16_t count = chem.soc_lut_count;
 	if (v_mv <= pgm_read_word(&chem.soc_voltage_mv[0])) {
@@ -61,6 +57,12 @@ static uint8_t soc_from_ocv(uint8_t channel, float v_ocv_v)
 		}
 	}
 	return pgm_read_byte(&chem.soc_percent[count - 1u]);
+}
+
+static uint8_t soc_from_ocv(uint8_t channel, float v_ocv_v)
+{
+	uint16_t v_mv = (v_ocv_v > 0.0f) ? (uint16_t)(v_ocv_v * 1000.0f) : 0u;
+	return soc_from_ocv_mv(channel, v_mv);
 }
 
 static float ocv_weight_from_current(int32_t i_abs_ma)
@@ -109,6 +111,30 @@ static uint16_t path_r_estimate_mohm(uint8_t ch)
 	return (uint16_t)(cell_ir + 200u);
 }
 
+static uint16_t estimate_display_ocv_mv(uint8_t ch)
+{
+	uint16_t ui_ocv_mv;
+	if (owner_is_charging(ch)
+		&& charging_get_ui_ocv_mv(ch, &ui_ocv_mv)) {
+		return ui_ocv_mv;
+	}
+	if (owner_is_discharging(ch)
+		&& discharging_get_ui_ocv_mv(ch, &ui_ocv_mv)) {
+		return ui_ocv_mv;
+	}
+
+	int32_t r_mohm = (int32_t)path_r_estimate_mohm(ch);
+	int32_t ir_drop_mv = ((int32_t)g_channels[ch].i_bat_ma * r_mohm) / 1000L;
+	int32_t ocv_mv = (int32_t)g_channels[ch].v_bat_mv - ir_drop_mv;
+	if (ocv_mv < 0) {
+		return 0u;
+	}
+	if (ocv_mv > 65535L) {
+		return 65535u;
+	}
+	return (uint16_t)ocv_mv;
+}
+
 static int32_t i_abs_of(int16_t v)
 {
 	return (v < 0) ? -(int32_t)v : (int32_t)v;
@@ -125,7 +151,6 @@ static void reset_discharge_session(uint8_t ch)
 {
 	s_dsg_active[ch] = false;
 	s_dsg_mah[ch] = 0.0f;
-	s_dsg_display_prev[ch] = 0u;
 }
 
 static void invalidate_capacity(uint8_t ch)
@@ -164,40 +189,17 @@ static void learn_capacity_from_span(uint8_t ch, float soc_span_pct, float deliv
 	}
 }
 
-/* Apply OCV snapshots only to the UI value; keep the internal estimator separate. */
-static void set_soc_display(uint8_t ch, uint8_t soc_est, bool done_full)
+static void set_soc_display(uint8_t ch)
 {
-	if (done_full) {
-		soc_display[ch] = 100u;
-		return;
+	soc_display[ch] = soc_from_ocv_mv(ch, s_display_ocv_mv[ch]);
+}
+
+uint16_t Battery_GetDisplayOcvMv(uint8_t channel)
+{
+	if (channel >= ACTIVE_CHANNELS) {
+		return 0u;
 	}
-
-	uint8_t soc_final = soc_est;
-	uint16_t ui_ocv_mv;
-
-	if (owner_is_charging(ch)) {
-		if (charging_get_ui_ocv_mv(ch, &ui_ocv_mv)) {
-			soc_final = soc_from_ocv(ch, (float)ui_ocv_mv * 0.001f);
-		}
-		if (soc_final > 99u) {
-			soc_final = 99u;
-		}
-		s_dsg_display_prev[ch] = soc_final;
-	} else if (owner_is_discharging(ch)
-		&& discharging_get_ui_ocv_mv(ch, &ui_ocv_mv)) {
-		soc_final = soc_from_ocv(ch, (float)ui_ocv_mv * 0.001f);
-		if (soc_final > s_dsg_display_prev[ch]) {
-			soc_final = s_dsg_display_prev[ch];
-		}
-		s_dsg_display_prev[ch] = soc_final;
-	} else if (owner_is_discharging(ch)
-		&& soc_final > s_dsg_display_prev[ch]) {
-		soc_final = s_dsg_display_prev[ch];
-	} else if (owner_is_discharging(ch)) {
-		s_dsg_display_prev[ch] = soc_final;
-	}
-
-	soc_display[ch] = soc_final;
+	return s_display_ocv_mv[channel];
 }
 
 void Battery_UpdateSoC(void)
@@ -210,17 +212,13 @@ void Battery_UpdateSoC(void)
 			reset_charge_session(ch);
 			reset_discharge_session(ch);
 			s_ocv_initialized[ch] = false;
+			s_display_ocv_mv[ch] = 0u;
 			invalidate_capacity(ch);
 			capacity_reset_measurement(ch);
 			continue;
 		}
 
-		if (g_channels[ch].owner != MODE_OWNER_NONE) {
-			s_last_owner[ch] = g_channels[ch].owner;
-		}
-		if (g_channels[ch].top_state != STATE_DONE) {
-			s_done_full[ch] = false;
-		}
+		s_display_ocv_mv[ch] = estimate_display_ocv_mv(ch);
 
 		uint16_t r_mohm = path_r_estimate_mohm(ch);
 		float v_ocv = ((float)g_channels[ch].v_bat_mv * 0.001f)
@@ -247,7 +245,6 @@ void Battery_UpdateSoC(void)
 				s_dsg_mah[ch] = 0.0f;
 				s_last_dsg_ms[ch] = now;
 				s_dsg_soc_prev[ch] = s_dsg_start[ch];
-				s_dsg_display_prev[ch] = s_dsg_start[ch];
 			}
 
 			uint32_t dt_ms = now - s_last_dsg_ms[ch];
@@ -281,7 +278,7 @@ void Battery_UpdateSoC(void)
 				soc_est = (float)s_dsg_soc_prev[ch];
 			}
 			s_dsg_soc_prev[ch] = (uint8_t)soc_est;
-			set_soc_display(ch, (uint8_t)soc_est, false);
+			set_soc_display(ch);
 			continue;
 		}
 
@@ -293,7 +290,7 @@ void Battery_UpdateSoC(void)
 
 			if (!s_chg_active[ch]) {
 				if (i_abs > 100) {
-					set_soc_display(ch, soc_ocv, false);
+					set_soc_display(ch);
 					continue;
 				}
 				s_chg_active[ch] = true;
@@ -356,7 +353,7 @@ void Battery_UpdateSoC(void)
 				soc_est = (float)s_soc_prev[ch];
 			}
 			s_soc_prev[ch] = (uint8_t)soc_est;
-			set_soc_display(ch, (uint8_t)soc_est, false);
+			set_soc_display(ch);
 			continue;
 		}
 
@@ -372,11 +369,6 @@ void Battery_UpdateSoC(void)
 
 		reset_charge_session(ch);
 		reset_discharge_session(ch);
-
-		if (done && (s_last_owner[ch] == MODE_OWNER_CHARGE
-				|| s_last_owner[ch] == MODE_OWNER_CAPACITY)) {
-			s_done_full[ch] = true;
-		}
-		set_soc_display(ch, soc_ocv, done && s_done_full[ch]);
+		set_soc_display(ch);
 	}
 }

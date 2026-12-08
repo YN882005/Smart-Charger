@@ -306,7 +306,7 @@ static uint8_t soc_to_segments(uint8_t soc)
 {
 	/* 5 icon segments: 20/40/60/80/100 %. The 100 % state is fully segmented,
 	 * while active charge/discharge modes animate only the live tip segment. */
-	uint8_t seg = (uint8_t)((uint16_t)soc * 5u / 100u);
+	uint8_t seg = (uint8_t)(((uint16_t)soc * 5u + 99u) / 100u);
 	if (seg > 5u) seg = 5u;
 	return seg;
 }

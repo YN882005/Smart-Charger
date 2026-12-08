@@ -344,7 +344,6 @@ static void refresh_samples(ina233_device_t devices[INA233_CHANNEL_COUNT],
 			bool ui_discharging_phase = channel_in_ui_discharging_phase(channel);
 			bool in_probe = charging_ui_probe_active(channel)
 				|| discharging_ui_probe_active(channel);
-			uint16_t ui_ocv_mv;
 
 			s_oled_samples[channel] = samples[channel];
 			s_oled_probe_sample[channel] =
@@ -356,18 +355,12 @@ static void refresh_samples(ina233_device_t devices[INA233_CHANNEL_COUNT],
 			}
 			s_oled_current_ma[channel] = i_avg_500ms_ma[channel];
 
-			if (ui_discharging_phase) {
-				if (discharging_get_ui_ocv_mv(channel, &ui_ocv_mv)) {
-					s_oled_samples[channel].bus_voltage_mv = ui_ocv_mv;
-					s_last_valid_v_mv[channel] = ui_ocv_mv;
+			if (ui_charging_phase || ui_discharging_phase) {
+				uint16_t display_ocv_mv = Battery_GetDisplayOcvMv(channel);
+				if (display_ocv_mv != 0u) {
+					s_oled_samples[channel].bus_voltage_mv = display_ocv_mv;
+					s_last_valid_v_mv[channel] = display_ocv_mv;
 				} else if (in_probe) {
-					s_oled_samples[channel].bus_voltage_mv =
-						s_last_valid_v_mv[channel];
-				} else {
-					s_last_valid_v_mv[channel] = samples[channel].bus_voltage_mv;
-				}
-			} else if (ui_charging_phase) {
-				if (in_probe) {
 					s_oled_samples[channel].bus_voltage_mv =
 						s_last_valid_v_mv[channel];
 				} else {
